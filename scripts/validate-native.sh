@@ -2,7 +2,8 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-export GRADLE_USER_HOME="$ROOT/.cache/gradle"
+# Project-local by default (never under $HOME); CI may point it at its cached location.
+export GRADLE_USER_HOME="${GRADLE_USER_HOME:-$ROOT/.cache/gradle}"
 
 if ! command -v java >/dev/null 2>&1; then
   echo "error: JDK 17 is required for native validation." >&2
@@ -34,7 +35,8 @@ fi
 
 cd "$ROOT/android"
 chmod +x ./gradlew
-./gradlew --no-daemon --stacktrace \
+# Extra arguments are passed to Gradle, e.g. -PreactNativeArchitectures=arm64-v8a
+./gradlew --no-daemon --stacktrace "$@" \
   :bluetooth-audio-router:testDebugUnitTest \
   :app:testDebugUnitTest \
   :bluetooth-audio-router:lintRelease \

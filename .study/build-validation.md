@@ -28,6 +28,12 @@ The native part intentionally fails if JDK 17 or Android SDK platform 35 is miss
 
 ## GitHub Actions
 
-`.github/workflows/validate.yml` runs on pushes, pull requests, and manual dispatch. It provisions Node 20.19.4, Temurin JDK 17, and Android platform/build-tools 35; uses workspace-local npm/Gradle caches; reconstructs the intentionally ignored wrapper JAR from the pinned React Native Gradle plugin; runs the same JS/native contract; and uploads APK, AAR, local Maven repository, and reports.
+`.github/workflows/validate.yml` runs on pushes, pull requests, and manual dispatch (docs-only changes to `*.md`, `.study/`, `.kiro/` are skipped). It uses only what GitHub's hosted `ubuntu-24.04` image already contains: Node 24 and Temurin JDK 17 from the runner tool cache, and the preinstalled Android SDK (platform 35, build-tools 35.0.0, NDK 27.3.13750724, CMake). Nothing is installed with `sdkmanager`; the NDK pin was moved from 27.1 to the image's 27.3 for this reason. The build records SDK packages before and after Gradle and annotates any download.
+
+Incremental builds: `gradle/actions/setup-gradle` restores and saves the Gradle User Home (dependencies, wrapper distribution, local build cache; `org.gradle.caching=true`), so unchanged tasks are `FROM-CACHE` on later runs. It writes the cache only from the default branch; other branches read it. `setup-node` caches npm downloads. CI passes `-PreactNativeArchitectures=arm64-v8a` (native code for the phone ABI only) and `-PbundleJsInDebug=true` (JS bundle embedded so the debug APK runs without Metro).
+
+The debug APK is signed with a CI debug key kept in the Actions cache (`ci-debug-keystore-v1`), so successive CI APKs install over each other. If that cache entry is ever evicted, a new key is generated, and the phone needs `adb uninstall com.robustbluetoothheadsetvoicenotes` once. `scripts/ci_report.py` fails the job unless the APK passes `apksigner verify` and contains `assets/index.android.bundle`.
+
+Evidence is emitted as annotations (Gradle task counts executed/from-cache/up-to-date, build time, SDK downloads, APK signer digest, ABIs, bundle), readable for this public repo through the check-runs API without a token. Artifacts: `app-debug-apk` (installable APK) and `android-build-outputs` (AAR, local Maven repo, test results, lint reports).
 
 This is build validation, not Maven Central publication. Publishing to a remote registry requires credentials and an explicit release workflow and is intentionally absent.

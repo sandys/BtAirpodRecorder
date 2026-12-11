@@ -6,6 +6,14 @@ react {
     // Autolinking + bundling configuration (defaults are correct for bare RN).
     // entryFile = file("../../index.js")
     autolinkLibrariesWithApp()
+
+    // -PbundleJsInDebug=true (used by CI) embeds the JS bundle in the debug APK,
+    // so a CI-built debug APK runs standalone without a Metro dev server.
+    // ReactHostImpl falls back to the bundled asset when Metro is unreachable.
+    // Local default is unchanged: debug loads JS from Metro.
+    if (project.findProperty("bundleJsInDebug")?.toString() == "true") {
+        debuggableVariants = []
+    }
 }
 
 def enableProguardInReleaseBuilds = false

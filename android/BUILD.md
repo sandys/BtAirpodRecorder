@@ -4,7 +4,7 @@ Robust-Bluetooth-Headset-VoiceNotes is an Android-only bare React Native project
 
 - React Native `0.76.5`, React `18.3.1`
 - Android Gradle Plugin `8.6.1`, Gradle `8.10.2`
-- Kotlin `2.0.21`, JDK `17`
+- Kotlin `2.0.21`, JDK `17`, NDK `27.3.13750724` (preinstalled on GitHub runners)
 - `minSdk 31` (Android 12), `compileSdk 35`, `targetSdk 35`
 
 ## One-time bootstrap (requires a local JDK 17 + Android SDK)
@@ -23,7 +23,8 @@ npm run validate
 ```
 
 A debug keystore is optional for compilation/tests. Without one, Gradle produces
-an unsigned debug APK. To install it, create this **project-local** key:
+an unsigned debug APK (CI generates and caches its own key; see
+`.study/build-validation.md`). To install a local build, create this **project-local** key:
 
 ```sh
 keytool -genkeypair -v \

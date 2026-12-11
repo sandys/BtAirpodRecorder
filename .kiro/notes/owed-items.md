@@ -1,5 +1,13 @@
 # Owed items (update every turn)
 
+## CI (GitHub Actions) - current task
+- Repo: public github.com/sandys/BtAirpodRecorder; the user pushed 9a177f9+ebab506 to main, including the decompiled Samsung APK (sources/smali/resources). FLAGGED: proprietary third-party code is now public; removal needs a history rewrite + force push (destructive) -> ASK USER.
+- Baseline run 48776995784 (ebab506): success, 259 s, Gradle step 215 s. FOUND (correction to earlier claims): all Kotlin compiled on CI, router JVM tests 18/18 and app 5/5 passed, lint warnings only. "Kotlin unrun" is no longer true for ebab506.
+- Baseline defects found: APK was app-debug-unsigned.apk (not installable); debug APK needs Metro (no JS bundle); NDK 27.1 not preinstalled (downloaded each run); 4 ABIs built; no Gradle/npm cache; third-party setup-android action; Node 20 not in the tool cache.
+- Changes: workflow rewritten (setup-gradle v6 enhanced cache, setup-node npm cache, no setup-android, Node 24, keystore cache + keytool, arm64-only, bundleJsInDebug, ci_report.py evidence annotations, APK signed/bundle check, python harness tests); ndk 27.3.13750724; app/build.gradle bundleJsInDebug property; validate-native.sh honours GRADLE_USER_HOME and passes args; docs.
+- To verify after push: run 1 (cold) and run 2 (warm) annotations: SDK downloads none? FROM-CACHE counts; APK signed+bundle; time vs 259 s. Open: CMake 3.22.1 may still download (measure).
+- Tools: tools/adb-docker/scratch/gh_run.py (runs/steps/artifacts), ci_reports.py (test/lint from an artifact); nightly.link proxy for public artifacts.
+
 ## Git
 - Commit 9a177f9 (git init, first commit, branch per git default): 33,641 files, working tree clean. Excluded: logs, .cxx, .kotlin, node_modules, voice-recorder.zip.
 - The pre-commit hook (.githooks -> scripts/validate.sh) is NOT installed (needs `git config core.hooksPath .githooks` via scripts/install-hooks.sh, which modifies git config) and would fail anyway without JDK 17 + SDK 35. JS validation was run by hand instead. ASK USER whether to install the hook.

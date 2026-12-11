@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""CI evidence helpers. Emits GitHub Actions annotations (::notice / ::error).
+
+Annotations are readable through the public check-runs API, so CI results can be
+verified for this open-source repo without a token.
+
+  ci_report.py sdk-snapshot <out.json>          record installed SDK/NDK/CMake packages
+  ci_report.py sdk-diff <before.json>           report packages the build downloaded
+  ci_report.py gradle-summary <gradle.log>      report executed/from-cache/up-to-date tasks
+  ci_report.py apk-check <app.apk>              require signed, standalone APK; report ABIs
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import zipfile
+
+SDK = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
+WATCHED = ("ndk", "cmake", "build-tools", "platforms")
+
+
+def notice(title, msg):
+    print(f"::notice title={title}::{msg}")
+
+
+def error(title, msg):
+    print(f"::error title={title}::{msg}")
+
+
+def installed():
+    out = {}
+    for d in WATCHED:
+        path = os.path.join(SDK, d)
+        out[d] = sorted(os.listdir(path)) if os.path.isdir(path) else []
+    return out
+
+
+def sdk_snapshot(path):
+    with open(path, "w") as fh:
+        json.dump(installed(), fh)
+    print(json.dumps(installed()))
+
+
+def sdk_diff(path):
+    with open(path) as fh:
+        before = json.load(fh)
+    after = installed()
+    added = {d: sorted(set(after[d]) - set(before.get(d, []))) for d in WATCHED}
+    added = {d: v for d, v in added.items() if v}
+    if added:
+        notice("SDK downloads", f"build downloaded SDK packages: {added}")
+    else:
+        notice("SDK downloads", "none; the build used only preinstalled runner SDK packages")
+
+
+def gradle_summary(path):
+    text = open(path, errors="replace").read()
+    m = re.findall(r"(\d+) actionable tasks?: ([^\n]+)", text)
+    build = re.findall(r"BUILD (SUCCESSFUL|FAILED) in ([^\n]+)", text)
+    if m:
+        total, detail = m[-1]
+        notice("Gradle tasks", f"{total} actionable tasks: {detail.strip()}")
+    if build:
+        notice("Gradle build", f"BUILD {build[-1][0]} in {build[-1][1].strip()}")
+    tests = re.findall(r"(\d+) tests? completed, (\d+) failed", text)
+    if tests:
+        notice("Gradle tests", f"failures reported: {tests}")
+
+
+def apk_check(apk):
+    if not os.path.isfile(apk):
+        folder = os.path.dirname(apk)
+        listing = os.listdir(folder) if os.path.isdir(folder) else []
+        error("Debug APK", f"{apk} missing (outputs: {listing}); an unsigned build is not installable")
+        sys.exit(1)
+    signer = os.path.join(SDK, "build-tools", "35.0.0", "apksigner")
+    res = subprocess.run([signer, "verify", "--print-certs", apk], capture_output=True, text=True)
+    if res.returncode != 0:
+        error("Debug APK", f"apksigner verify failed: {res.stderr.strip() or res.stdout.strip()}")
+        sys.exit(1)
+    digest = re.search(r"certificate SHA-256 digest: ([0-9a-f]+)", res.stdout)
+    with zipfile.ZipFile(apk) as z:
+        names = z.namelist()
+    abis = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2})
+    bundled = "assets/index.android.bundle" in names
+    size_mb = os.path.getsize(apk) / 1e6
+    notice("Debug APK", f"signed (cert SHA-256 {digest.group(1) if digest else '?'}); "
+                        f"ABIs {abis}; JS bundle embedded: {bundled}; {size_mb:.1f} MB")
+    if not bundled:
+        error("Debug APK", "JS bundle missing: the APK would need a Metro dev server")
+        sys.exit(1)
+
+
+def main():
+    if len(sys.argv) != 3:
+        print(__doc__)
+        sys.exit(2)
+    cmd, arg = sys.argv[1], sys.argv[2]
+    {"sdk-snapshot": sdk_snapshot, "sdk-diff": sdk_diff,
+     "gradle-summary": gradle_summary, "apk-check": apk_check}[cmd](arg)
+
+
+if __name__ == "__main__":
+    main()

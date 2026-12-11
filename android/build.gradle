@@ -5,7 +5,9 @@ buildscript {
         minSdkVersion = 31
         compileSdkVersion = 35
         targetSdkVersion = 35
-        ndkVersion = "27.1.12297006"
+        // NDK preinstalled on GitHub's ubuntu-24.04 runner image (its default NDK),
+        // so CI never downloads an NDK. Same r27 line as the previous 27.1 pin.
+        ndkVersion = "27.3.13750724"
         kotlinVersion = "2.0.21"
     }
     repositories {
