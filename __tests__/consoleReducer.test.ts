@@ -75,51 +75,28 @@ function stateWith(partial: Partial<RecorderState> = {}): RecorderState {
   };
 }
 
-describe('consoleReducer: device loading & selection', () => {
-  it('loads devices and keeps a still-present selection', () => {
-    let s = consoleReducer(initialConsoleState, {
+const NO_SELECTION = {selectedStableId: null};
+
+describe('consoleReducer: device loading', () => {
+  it('stores the loaded device lists and has no selection state of its own', () => {
+    const s = consoleReducer(initialConsoleState, {
       type: 'DEVICES_LOADED',
       comm: [sco],
-      input: [sco],
+      input: [sco, a2dp],
+      output: [a2dp],
     });
-    s = consoleReducer(s, {type: 'SELECT_DEVICE', stableId: sco.stableId});
-    expect(s.selectedStableId).toBe(sco.stableId);
-
-    // Device still present on next load -> selection preserved.
-    s = consoleReducer(s, {type: 'DEVICES_LOADED', comm: [sco], input: [sco]});
-    expect(s.selectedStableId).toBe(sco.stableId);
+    expect(s.commDevices).toEqual([sco]);
+    expect(s.inputDevices).toEqual([sco, a2dp]);
+    expect(s.outputDevices).toEqual([a2dp]);
+    expect('selectedStableId' in s).toBe(false);
   });
 
-  it('falls back to built-in mic when the selected device disappears', () => {
+  it('keeps previous outputs when a load omits them', () => {
     let s = consoleReducer(initialConsoleState, {
-      type: 'DEVICES_LOADED',
-      comm: [sco],
-      input: [sco],
+      type: 'DEVICES_LOADED', comm: [], input: [], output: [a2dp],
     });
-    s = consoleReducer(s, {type: 'SELECT_DEVICE', stableId: sco.stableId});
     s = consoleReducer(s, {type: 'DEVICES_LOADED', comm: [], input: []});
-    expect(s.selectedStableId).toBeNull();
-  });
-
-  it('ignores selection of a non-communication-capable device (A2DP, decision 6)', () => {
-    let s = consoleReducer(initialConsoleState, {
-      type: 'DEVICES_LOADED',
-      comm: [sco], // A2DP never appears as communication-capable
-      input: [sco],
-    });
-    s = consoleReducer(s, {type: 'SELECT_DEVICE', stableId: a2dp.stableId});
-    expect(s.selectedStableId).toBeNull();
-  });
-
-  it('forces mono when a communication device is selected (SCO)', () => {
-    let s = consoleReducer(initialConsoleState, {
-      type: 'DEVICES_LOADED',
-      comm: [sco],
-      input: [sco],
-    });
-    s = consoleReducer(s, {type: 'SET_CHANNELS', channelCount: 2});
-    s = consoleReducer(s, {type: 'SELECT_DEVICE', stableId: sco.stableId});
-    expect(s.config.channelCount).toBe(1);
+    expect(s.outputDevices).toEqual([a2dp]);
   });
 });
 
@@ -147,7 +124,7 @@ describe('consoleReducer: config controls', () => {
       type: 'SET_AUDIO_MODE',
       audioMode: CaptureAudioMode.NORMAL,
     });
-    const config = buildRecorderConfig(s);
+    const config = buildRecorderConfig(s, NO_SELECTION);
     expect(config.audioSource).toBe(CaptureAudioSource.VOICE_COMMUNICATION);
     expect(config.audioMode).toBe(CaptureAudioMode.NORMAL);
   });
@@ -176,7 +153,7 @@ describe('buildRecorderConfig: effects only apply to AudioRecord (decision 10)',
 
   it('nulls effects out under MediaRecorder even when toggled on', () => {
     const s = enableAllEffects(initialConsoleState); // engine defaults to MEDIA_RECORDER
-    const cfg = buildRecorderConfig(s);
+    const cfg = buildRecorderConfig(s, NO_SELECTION);
     expect(cfg.engine).toBe(RecorderEngine.MEDIA_RECORDER);
     expect(cfg.enableNoiseSuppressor).toBe(false);
     expect(cfg.enableAcousticEchoCanceler).toBe(false);
@@ -189,20 +166,22 @@ describe('buildRecorderConfig: effects only apply to AudioRecord (decision 10)',
       engine: RecorderEngine.AUDIO_RECORD,
     });
     s = enableAllEffects(s);
-    const cfg = buildRecorderConfig(s);
+    const cfg = buildRecorderConfig(s, NO_SELECTION);
     expect(cfg.enableNoiseSuppressor).toBe(true);
     expect(cfg.enableAcousticEchoCanceler).toBe(true);
     expect(cfg.enableAutomaticGainControl).toBe(true);
   });
 
-  it('carries the selected device id through unchanged (decision 15)', () => {
-    let s = consoleReducer(initialConsoleState, {
-      type: 'DEVICES_LOADED',
-      comm: [sco],
-      input: [sco],
-    });
-    s = consoleReducer(s, {type: 'SELECT_DEVICE', stableId: sco.stableId});
-    expect(buildRecorderConfig(s).selectedStableId).toBe(sco.stableId);
+  it('takes selectedStableId from the live selection (decision 15)', () => {
+    const cfg = buildRecorderConfig(initialConsoleState, {selectedStableId: sco.stableId});
+    expect(cfg.selectedStableId).toBe(sco.stableId);
+    expect(buildRecorderConfig(initialConsoleState, NO_SELECTION).selectedStableId).toBeNull();
+  });
+
+  it('forces mono for an external device and keeps the chosen channels for the phone mic', () => {
+    const stereo = consoleReducer(initialConsoleState, {type: 'SET_CHANNELS', channelCount: 2});
+    expect(buildRecorderConfig(stereo, {selectedStableId: sco.stableId}).channelCount).toBe(1);
+    expect(buildRecorderConfig(stereo, NO_SELECTION).channelCount).toBe(2);
   });
 });
 
@@ -296,7 +275,7 @@ describe('logs & diagnostic export', () => {
       },
     });
     s = consoleReducer(s, {type: 'LOG', level: 'info', message: 'hello', ts: 0});
-    const json = buildDiagnosticExport(s);
+    const json = buildDiagnosticExport(s, {selectedStableId: null, origin: 'auto'});
     const parsed = JSON.parse(json);
     expect(parsed.diagnostics.audioMode).toBe('MODE_IN_COMMUNICATION');
     expect(parsed.config).toEqual(DEFAULT_CONFIG);
@@ -304,7 +283,7 @@ describe('logs & diagnostic export', () => {
     expect(typeof parsed.exportedAt).toBe('string');
   });
 
-  it('reports the live device selection, not the legacy console selection', () => {
+  it('reports the live device selection', () => {
     const json = buildDiagnosticExport(initialConsoleState, {
       selectedStableId: 'BLUETOOTH_SCO:AA:BB',
       origin: 'user',

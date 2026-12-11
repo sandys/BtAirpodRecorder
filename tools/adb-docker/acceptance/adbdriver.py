@@ -31,6 +31,11 @@ def hook_command(package: str, cmd: str, cid: str, extras: Optional[dict] = None
     return argv
 
 
+def recordings_dir(package: str) -> str:
+    """RecorderCoordinator writes rec_<ms>.m4a to context.getExternalFilesDir(null)."""
+    return f"/sdcard/Android/data/{package}/files"
+
+
 def parse_device_time(text: str) -> Optional[datetime]:
     text = text.strip()
     for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
@@ -83,6 +88,8 @@ class Run:
         self.audio: List[Tuple[datetime, str]] = []
         self.marks: List[Tuple[datetime, str]] = []
         self.pre_audio = self.post_audio = ""
+        self.files_before: Optional[List[str]] = None
+        self.files_after: Optional[List[str]] = None
         self._stop = threading.Event()
         self._threads: List[threading.Thread] = []
         self._proc: Optional[subprocess.Popen] = None
@@ -143,6 +150,12 @@ class Run:
         with open(os.path.join(self.out_dir, name), "w") as fh:
             fh.write(P.mask(text))
 
+    def list_recordings(self) -> Optional[List[str]]:
+        out = self.adb.shell("ls", "-1", recordings_dir(self.package), timeout=20)
+        if "No such file" in out or "Permission denied" in out or "<timeout>" in out:
+            return None
+        return P.parse_recordings_listing(out)
+
     # ---- operator / marks
     def mark(self, label: str) -> datetime:
         ts = self.adb.now()
@@ -190,7 +203,7 @@ class Run:
     def evidence(self, profile: S.Profile = S.OURS, year: Optional[int] = None) -> S.Evidence:
         year = year or self.adb.now().year
         ev = S.Evidence(self.uid, self.package, year, profile, list(self.lines), [], list(self.marks),
-                        self.pre_audio, self.post_audio)
+                        self.pre_audio, self.post_audio, self.files_before, self.files_after)
         audio = self.audio
         for ts, text in self.flinger:
             near = min(audio, key=lambda a: abs((a[0] - ts).total_seconds()), default=None)

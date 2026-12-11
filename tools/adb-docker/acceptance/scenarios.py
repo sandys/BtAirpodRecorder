@@ -55,6 +55,8 @@ class Evidence:
     marks: List[Tuple[datetime, str]] = field(default_factory=list)
     pre_audio: Optional[str] = None
     post_audio: Optional[str] = None
+    files_before: Optional[List[str]] = None  # rec_*.m4a names in the app files dir before / after the run
+    files_after: Optional[List[str]] = None
 
     def app_events(self) -> List[dict]:
         return P.acceptance_events(self.logcat)
@@ -270,7 +272,9 @@ def s3_route_loss(ev: Evidence, win: RecWindow, max_pause_ms: int = 500) -> dict
 
 
 # ----------------------------------------------------------------------------- S4
-def s4_reconnect(ev: Evidence, reconnect_label: str = "earbuds_out_of_case") -> dict:
+def s4_reconnect(ev: Evidence, reconnect_label: str = "earbuds_out_of_case", manual_resume: bool = False) -> dict:
+    """Auto-resume is the default: after the reconnect mark the harness must NOT call `resume`.
+    manual_resume=True keeps the legacy flow (harness retries `resume` after reconnect)."""
     if not ev.profile.has_app_state:
         return result("S4", "Reconnect", [check("app_state", "SKIP", "needs BtRecAcceptance STATE evidence")])
     events = ev.app_events()
@@ -286,13 +290,158 @@ def s4_reconnect(ev: Evidence, reconnect_label: str = "earbuds_out_of_case") -> 
         checks.append(check("early_resume_refused", "PASS" if all(e.get("phase") == "PAUSED_ROUTE_LOST" for e in early) else "FAIL",
                             f"{len(early)} resume attempt(s) before reconnect"))
         after = [e for e in after if e["ts"] >= mark]
+        if not manual_resume:
+            late = [e for e in events if e["kind"] == "CMD" and e.get("cmd") == "resume" and e["ts"] >= mark]
+            checks.append(check("no_harness_resume_after_reconnect", "PASS" if not late else "FAIL",
+                                f"{len(late)} harness resume call(s) after the reconnect mark (auto-resume expected)"))
     good = [e for e in after if e.get("verified") == "true" and e.get("comm") == e.get("recorder") == e.get("requested")]
     bad = [e for e in after if e not in good]
     checks.append(check("resume_only_when_both_layers_confirmed", "PASS" if good and not bad else "FAIL",
                         f"{len(good)} verified RECORDING, {len(bad)} unverified after loss"))
     same = {e.get("requested") for e in st if e.get("requested") not in (None, "none")}
     checks.append(check("same_stable_id", "PASS" if len(same) == 1 else "FAIL", f"{len(same)} distinct requested id(s)"))
-    return result("S4", "Reconnect (same stableId, verified resume)", checks)
+    title = "Reconnect (same stableId, verified resume)" + (" [manual resume]" if manual_resume else " [auto-resume]")
+    return result("S4", title, checks)
+
+
+# ----------------------------------------------------------------------------- S8
+def _tok(stable: Optional[str]) -> str:
+    return stable if stable else "none"
+
+
+def uid_window_patches(ev: Evidence) -> List[P.PatchEvent]:
+    """Input patches of every AudioFlinger track our uid created (a resume may create a new track)."""
+    seen, out = set(), []
+    for w in windows(ev):
+        for p in w.events:
+            key = (p.ts, p.kind, p.old, p.new, p.thread)
+            if key not in seen:
+                seen.add(key)
+                out.append(p)
+    return sorted(out, key=lambda p: p.ts)
+
+
+def s8_mid_switch(ev: Evidence, target_stable: Optional[str], max_wrong_ms: int = 500) -> dict:
+    """Mid-recording `switch` to `target_stable` (None = built-in mic).
+
+    wrong-device window = (patch to the new device AFTER the resume log: the app already says RECORDING on the
+    new device while the input is still elsewhere) + (patch BEFORE leaving RECORDING: the old session was still
+    recording while the input had already moved). Both components are reported separately.
+    """
+    title = "Mid-recording switch"
+    if not ev.profile.has_app_state:
+        return result("S8", title, [check("app_state", "SKIP", "needs BtRecAcceptance STATE evidence")])
+    events = ev.app_events()
+    cmds = [e for e in events if e["kind"] == "CMD" and e.get("cmd") == "switch"]
+    if not cmds:
+        return result("S8", title, [check("switch_issued", "FAIL", "no switch CMD logged by the hook")])
+    t_cmd = cmds[0]["ts"]
+    want = _tok(target_stable)
+    checks = [check("switch_issued", "PASS", f"switch -> {want} at {t_cmd.time()}")]
+    metrics: dict = {"target": want}
+    results = [e for e in events if e["kind"] == "RESULT" and e.get("cmd") == "switch" and e["ts"] >= t_cmd]
+    if results:
+        r = results[0]
+        metrics["switch_result_ok"] = r.get("ok")
+        checks.append(check("switch_result_ok", "PASS" if r.get("ok") == "true" else "FAIL",
+                            f"ok={r.get('ok')} phase={r.get('phase')} err={r.get('err')}"))
+    st = [e for e in events if e["kind"] == "STATE" and e["ts"] >= t_cmd]
+    leave = next((e for e in st if e.get("phase") != "RECORDING"), None)
+    if leave is None:
+        checks.append(check("paused_then_recording", "FAIL", "never left RECORDING after the switch command"))
+        return result("S8", title, checks, metrics)
+    resume = next((e for e in st if e["ts"] > leave["ts"] and e.get("phase") == "RECORDING"), None)
+    seq_ok = leave.get("phase") == "PAUSED" and resume is not None
+    checks.append(check("paused_then_recording", "PASS" if seq_ok else "FAIL",
+                        f"left RECORDING as {leave.get('phase')} (err={leave.get('err')}); "
+                        + (f"RECORDING again after {ms(resume['ts'] - leave['ts'])} ms" if resume
+                           else "never returned to RECORDING")))
+    if resume is not None:
+        good = (resume.get("verified") == "true" and resume.get("requested") == want
+                and (want == "none" or resume.get("recorder") == want))
+        checks.append(check("verified_on_new_device", "PASS" if good else "FAIL",
+                            f"requested={resume.get('requested')} comm={resume.get('comm')} "
+                            f"recorder={resume.get('recorder')} verified={resume.get('verified')} (want {want})"))
+    target_set = {BUILTIN_IN} if target_stable is None else BT_IN
+    patches = [p for p in uid_window_patches(ev) if p.ts >= t_cmd]
+    metrics["patch_sequence"] = [f"{p.kind}:{p.old}->{p.new}@{p.ts.time()}" for p in patches]
+    moved = next((p for p in patches if p.kind == "CREATE" and p.new in target_set), None)
+    if moved is None:
+        checks.append(check("input_patch_moved", "FAIL",
+                            f"no AudioFlinger CREATE patch to {sorted(target_set)} for our uid after the switch"))
+    else:
+        checks.append(check("input_patch_moved", "PASS", f"{moved.old}->{moved.new} at {moved.ts.time()}"))
+        metrics["leave_to_patch_ms"] = ms(moved.ts - leave["ts"])
+        if resume is not None:
+            before = max(0, ms(leave["ts"] - moved.ts))
+            after = max(0, ms(moved.ts - resume["ts"]))
+            metrics.update(patch_to_resume_ms=ms(resume["ts"] - moved.ts), leave_to_resume_ms=ms(resume["ts"] - leave["ts"]),
+                           wrong_device_before_pause_ms=before, wrong_device_after_resume_ms=after,
+                           wrong_device_window_ms=before + after)
+            checks.append(check("wrong_device_window_ms", "PASS" if before + after <= max_wrong_ms else "FAIL",
+                                f"{before} ms recorded on the old input after the patch moved (before pause log) + "
+                                f"{after} ms RECORDING logged before the patch reached the new device "
+                                f"(limit {max_wrong_ms} ms); leave->patch {metrics['leave_to_patch_ms']} ms, "
+                                f"patch->resume log {metrics['patch_to_resume_ms']} ms", before + after))
+    if ev.files_before is None or ev.files_after is None:
+        checks.append(check("single_output_file", "INCONCLUSIVE", "recording file listing not collected"))
+    else:
+        new = sorted(set(ev.files_after) - set(ev.files_before))
+        checks.append(check("single_output_file", "PASS" if len(new) == 1 else "FAIL",
+                            f"{len(new)} new rec_*.m4a file(s) after the run: {new}. Proves no second file was "
+                            "created; not that the audio is gapless/continuous."))
+    # The hook logs the session's output file on every STATE line (file=<name>): a switch
+    # must keep one file across PAUSED -> RECORDING, so all non-null values must agree.
+    names = sorted({e["file"] for e in events
+                    if e["kind"] == "STATE" and e.get("file") not in (None, "", "none")})
+    if not names:
+        checks.append(check("same_file_in_state", "INFO", "no file= values in STATE lines (APK predates the hook field)"))
+    else:
+        checks.append(check("same_file_in_state", "PASS" if len(names) == 1 else "FAIL",
+                            f"output file(s) reported across the switch: {names}"))
+    return result("S8", title, checks, metrics)
+
+
+# ----------------------------------------------------------------------------- S9
+def s9_auto_resume(ev: Evidence, stable: str, max_resume_ms: int = 15000,
+                   reconnect_label: str = "earbuds_out_of_case") -> dict:
+    """Earbuds into case (PAUSED_ROUTE_LOST) then out again: the app must resume by itself."""
+    title = "Auto-resume after reconnect"
+    if not ev.profile.has_app_state:
+        return result("S9", title, [check("app_state", "SKIP", "needs BtRecAcceptance STATE evidence")])
+    events = ev.app_events()
+    st = [e for e in events if e["kind"] == "STATE"]
+    lost = next((e for e in st if e.get("phase") == "PAUSED_ROUTE_LOST"), None)
+    if lost is None:
+        return result("S9", title, [check("paused_route_lost_first", "FAIL", "never reached PAUSED_ROUTE_LOST")])
+    checks = [check("paused_route_lost_first", "PASS", f"at {lost['ts'].time()}")]
+    mark = next((t for t, l in ev.marks if l == reconnect_label), None)
+    manual = [e for e in events if e["kind"] == "CMD" and e.get("cmd") == "resume" and e["ts"] > lost["ts"]]
+    checks.append(check("no_harness_resume", "PASS" if not manual else "FAIL",
+                        f"{len(manual)} harness resume call(s) after PAUSED_ROUTE_LOST (must be 0)"))
+    after = [e for e in st if e["ts"] > lost["ts"]]
+    rec = [e for e in after if e.get("phase") == "RECORDING"]
+    # Wrong-device invariant: no RECORDING state after the loss may be on the built-in mic, on another
+    # device, or unverified - at ANY point, including a resume that later turns out fine.
+    wrong = [e for e in rec if e.get("requested") != stable or e.get("verified") != "true"
+             or str(e.get("recorder", "")).startswith("BUILTIN_MIC") or e.get("recorder") != stable]
+    checks.append(check("never_resumed_on_builtin_or_unverified", "PASS" if not wrong else "FAIL",
+                        f"{len(rec)} RECORDING state(s) after loss, {len(wrong)} not verified on {stable}"))
+    good = next((e for e in rec if e not in wrong), None)
+    metrics: dict = {}
+    if good is None:
+        checks.append(check("auto_resumed", "FAIL", "no verified RECORDING on the same stableId after the loss"))
+    else:
+        ref = mark or lost["ts"]
+        d = max(0, ms(good["ts"] - ref))
+        metrics.update(resume_after_reconnect_ms=d, reference="operator_mark" if mark else "paused_route_lost",
+                       lost_to_resume_ms=ms(good["ts"] - lost["ts"]))
+        early = mark is not None and good["ts"] < mark
+        checks.append(check("auto_resumed", "PASS" if d <= max_resume_ms else "FAIL",
+                            f"verified RECORDING on {stable} {d} ms after "
+                            f"{'the reconnect mark' if mark else 'PAUSED_ROUTE_LOST (no reconnect mark)'}"
+                            f"{' (resume preceded the Enter press)' if early else ''} (limit {max_resume_ms} ms)", d))
+    return result("S9", title, checks, metrics)
 
 
 # ----------------------------------------------------------------------------- S5

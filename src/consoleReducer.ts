@@ -34,7 +34,6 @@ export interface ConsoleState {
   commDevices: AudioDeviceIdentity[];
   inputDevices: AudioDeviceIdentity[];
   outputDevices: AudioDeviceIdentity[];
-  selectedStableId: string | null;
   config: ConsoleConfig;
   recorderState: RecorderState | null;
   diagnostics: Diagnostics | null;
@@ -67,7 +66,6 @@ export const initialConsoleState: ConsoleState = {
   commDevices: [],
   inputDevices: [],
   outputDevices: [],
-  selectedStableId: null,
   config: DEFAULT_CONFIG,
   recorderState: null,
   diagnostics: null,
@@ -82,7 +80,6 @@ export type ConsoleAction =
       input: AudioDeviceIdentity[];
       output?: AudioDeviceIdentity[];
     }
-  | {type: 'SELECT_DEVICE'; stableId: string | null}
   | {type: 'SET_ENGINE'; engine: RecorderEngine}
   | {type: 'SET_SAMPLE_RATE'; sampleRate: number}
   | {type: 'SET_BIT_RATE'; bitRate: number}
@@ -97,13 +94,6 @@ export type ConsoleAction =
   | {type: 'CLEAR_LOGS'}
   | {type: 'NATIVE_LINKED'; linked: boolean};
 
-function isSelectable(stableId: string | null, devices: AudioDeviceIdentity[]): boolean {
-  if (stableId === null) {
-    return true;
-  }
-  return devices.some(d => d.stableId === stableId && d.isCommunicationCapable);
-}
-
 export function consoleReducer(state: ConsoleState, action: ConsoleAction): ConsoleState {
   switch (action.type) {
     case 'DEVICES_LOADED':
@@ -112,21 +102,6 @@ export function consoleReducer(state: ConsoleState, action: ConsoleAction): Cons
         commDevices: action.comm,
         inputDevices: action.input,
         outputDevices: action.output ?? state.outputDevices,
-        selectedStableId: isSelectable(state.selectedStableId, action.comm)
-          ? state.selectedStableId
-          : null,
-      };
-    case 'SELECT_DEVICE':
-      if (!isSelectable(action.stableId, state.commDevices)) {
-        return state;
-      }
-      return {
-        ...state,
-        selectedStableId: action.stableId,
-        config: {
-          ...state.config,
-          channelCount: action.stableId === null ? state.config.channelCount : 1,
-        },
       };
     case 'SET_ENGINE':
       return {...state, config: {...state.config, engine: action.engine}};
@@ -181,15 +156,22 @@ export function consoleReducer(state: ConsoleState, action: ConsoleAction): Cons
   }
 }
 
-export function buildRecorderConfig(state: ConsoleState): RecorderConfig {
+/**
+ * @param selection the live device selection (src/deviceSelection.ts); it is the
+ * only source of `selectedStableId`. A selected external device is mono (SCO).
+ */
+export function buildRecorderConfig(
+  state: ConsoleState,
+  selection: {selectedStableId: string | null},
+): RecorderConfig {
   const c = state.config;
   const effectsApply = c.engine === RecorderEngine.AUDIO_RECORD;
   return {
     engine: c.engine,
-    selectedStableId: state.selectedStableId,
+    selectedStableId: selection.selectedStableId,
     bitRate: c.bitRate,
     sampleRate: c.sampleRate,
-    channelCount: c.channelCount,
+    channelCount: selection.selectedStableId === null ? c.channelCount : 1,
     audioSource: c.audioSource,
     audioMode: c.audioMode,
     enableNoiseSuppressor: effectsApply && c.enableNoiseSuppressor,
@@ -223,20 +205,18 @@ export function routeVerdict(state: RecorderState | null): {
 }
 
 /**
- * @param selection the live device selection (src/deviceSelection.ts). The console
- * state's own `selectedStableId` is legacy and no longer drives recording, so the
- * export reports the real selection when provided.
+ * @param selection the live device selection (src/deviceSelection.ts).
  */
 export function buildDiagnosticExport(
   state: ConsoleState,
-  selection?: {selectedStableId: string | null; origin: 'auto' | 'user'},
+  selection: {selectedStableId: string | null; origin: 'auto' | 'user'},
 ): string {
   return JSON.stringify(
     {
       exportedAt: new Date().toISOString(),
       nativeLinked: state.nativeLinked,
-      selectedStableId: selection ? selection.selectedStableId : state.selectedStableId,
-      selectionOrigin: selection?.origin ?? null,
+      selectedStableId: selection.selectedStableId,
+      selectionOrigin: selection.origin,
       config: state.config,
       recorderState: state.recorderState,
       diagnostics: state.diagnostics,

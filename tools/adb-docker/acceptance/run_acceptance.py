@@ -2,7 +2,7 @@
 """On-device acceptance runner (live) and capture replay (offline). Python 3 stdlib only.
 
   run_acceptance.py replay [--session DIR ...] --target-uid 10338 --package com.sec.android.app.voicenote
-  run_acceptance.py live --scenarios S1,S2,S3,S4,S5,S6,S7 [--serial RZCY30KJ5HR] [--container adb-usb]
+  run_acceptance.py live --scenarios S1,S2,S3,S4,S5,S6,S7,S8,S9 [--serial RZCY30KJ5HR] [--container adb-usb]
 
 Results: tools/adb-docker/logs/acceptance-<ts>/<scenario>.json|.txt (MAC addresses masked).
 """
@@ -139,6 +139,17 @@ def live_s1_s2(a) -> List[dict]:
     return [S.s1_bt_happy_path(ev, win, a.max_bt_ms), S.s2_startup(ev, win, a.max_silence_ms)]
 
 
+def wait_recording_after(run, since, timeout_s: float):
+    """First STATE phase=RECORDING logged after `since` (device-clock datetime), polling up to timeout_s."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        for e in P.acceptance_events(list(run.lines)):
+            if e["kind"] == "STATE" and e.get("phase") == "RECORDING" and e["ts"] >= since:
+                return e
+        time.sleep(0.25)
+    return None
+
+
 def live_s3_s4(a) -> List[dict]:
     adb, run = live_run(a, "S3S4")
     run.start()
@@ -151,26 +162,80 @@ def live_s3_s4(a) -> List[dict]:
         run.prompt("earbuds_into_case", "Put the earbuds in the case NOW and close it.", a.yes)
         lost = run.wait_phase("PAUSED_ROUTE_LOST", 20)
         early = run.hook("resume")  # must be refused while the device is gone
-        run.prompt("earbuds_out_of_case", "Take the earbuds out of the case and put them in your ears.", a.yes)
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            if pick_bt_device(run.devices()) == stable:
-                break
-            time.sleep(1.5)
-        for _ in range(8):
-            run.hook("resume")
-            if run.wait_phase("RECORDING", 4):
-                break
+        mark = run.prompt("earbuds_out_of_case", "Take the earbuds out of the case and put them in your ears."
+                          + ("" if a.manual_resume else " Do NOT touch the phone (the app must auto-resume)."), a.yes)
+        if a.manual_resume:
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                if pick_bt_device(run.devices()) == stable:
+                    break
+                time.sleep(1.5)
+            for _ in range(8):
+                run.hook("resume")
+                if run.wait_phase("RECORDING", 4):
+                    break
+        else:
+            wait_recording_after(run, mark, a.max_resume_ms / 1000.0 + 5)
         time.sleep(3)
         run.hook("stop")
         time.sleep(2)
     finally:
         run.stop()
     ev, win = finish_window(run, a)
-    out = [S.s4_reconnect(ev)]
+    out = [S.s4_reconnect(ev, manual_resume=a.manual_resume)]
     if win:
         out.insert(0, S.s3_route_loss(ev, win, a.max_pause_ms))
     return out
+
+
+def live_s8(a) -> List[dict]:
+    """Start on A (BT or phone mic), `switch` to the other, stop. Needs earbuds connected for both directions."""
+    adb, run = live_run(a, "S8")
+    run.start()
+    try:
+        run.prompt("earbuds_in_ears", "Earbuds connected and in your ears.", a.yes)
+        bt = bt_stable(run, a)
+        first, target = (bt, None) if a.s8_from == "bt" else (None, bt)
+        run.files_before = run.list_recordings()
+        run.hook("start", start_extras(a, first, a.audio_mode))
+        run.wait_phase("RECORDING", 20)
+        run.prompt("speak", "Keep speaking; the harness will switch the input mid-recording.", a.yes)
+        time.sleep(4)
+        run.hook("switch", {"stable_id": target or "none"}, wait_s=40)
+        time.sleep(4)
+        run.hook("stop")
+        time.sleep(2)
+        run.files_after = run.list_recordings()
+    finally:
+        run.stop()
+    ev = run.evidence()
+    r = S.s8_mid_switch(ev, target, a.max_wrong_ms)
+    r["metrics"]["direction"] = f"{a.s8_from}->{'mic' if a.s8_from == 'bt' else 'bt'}"
+    return [r]
+
+
+def live_s9(a) -> List[dict]:
+    """Earbuds into case then out; the app must auto-resume on its own (no harness resume call)."""
+    adb, run = live_run(a, "S9")
+    run.start()
+    try:
+        run.prompt("earbuds_in_ears", "Earbuds connected, in ears.", a.yes)
+        stable = bt_stable(run, a)
+        run.hook("start", start_extras(a, stable, a.audio_mode))
+        run.wait_phase("RECORDING", 20)
+        time.sleep(3)
+        run.prompt("earbuds_into_case", "Put the earbuds in the case NOW and close it.", a.yes)
+        run.wait_phase("PAUSED_ROUTE_LOST", 20)
+        time.sleep(3)
+        mark = run.prompt("earbuds_out_of_case",
+                          "Take the earbuds out and put them in your ears. Do NOT touch the phone.", a.yes)
+        wait_recording_after(run, mark, a.max_resume_ms / 1000.0 + 5)
+        time.sleep(3)
+        run.hook("stop")
+        time.sleep(2)
+    finally:
+        run.stop()
+    return [S.s9_auto_resume(run.evidence(), stable, a.max_resume_ms)]
 
 
 def live_s5(a) -> List[dict]:
@@ -245,7 +310,7 @@ def live_s7(a) -> List[dict]:
 
 
 LIVE = {"S1": live_s1_s2, "S2": live_s1_s2, "S3": live_s3_s4, "S4": live_s3_s4, "S5": live_s5, "S6": live_s6,
-        "S7": live_s7}
+        "S7": live_s7, "S8": live_s8, "S9": live_s9}
 
 
 def cmd_live(a) -> int:
@@ -276,6 +341,8 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--max-bt-ms", type=int, default=3000, help="S1: max track-start -> BT input patch")
         s.add_argument("--max-pause-ms", type=int, default=500, help="S3/S5: max wrong-device window")
         s.add_argument("--max-silence-ms", type=int, default=500, help="S2: max leading digital silence")
+        s.add_argument("--max-wrong-ms", type=int, default=500, help="S8: max wrong-device capture window")
+        s.add_argument("--max-resume-ms", type=int, default=15000, help="S9/S4: max reconnect -> verified auto-resume")
         s.add_argument("--package", default=DEFAULT_PACKAGE if name == "live" else "com.sec.android.app.voicenote")
     r = sub.choices["replay"]
     r.add_argument("--session", action="append", help="capture dir (repeatable); default: the two Samsung sessions")
@@ -284,7 +351,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-write", action="store_true")
     r.set_defaults(fn=cmd_replay)
     l = sub.choices["live"]
-    l.add_argument("--scenarios", default="S1,S2,S3,S4,S5,S6,S7")
+    l.add_argument("--scenarios", default="S1,S2,S3,S4,S5,S6,S7,S8,S9")
+    l.add_argument("--s8-from", default="bt", choices=["bt", "mic"], help="S8: start on BT (switch to mic) or on the mic")
+    l.add_argument("--manual-resume", action="store_true",
+                   help="S4: legacy flow, the harness calls `resume` repeatedly after reconnect (default: auto-resume)")
     l.add_argument("--serial", default="RZCY30KJ5HR")
     l.add_argument("--container", default="adb-usb")
     l.add_argument("--uid", type=int, help="app uid (default: looked up with `pm list packages -U`)")

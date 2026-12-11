@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useReducer, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useReducer, useState} from 'react';
 import {
   Button,
   FlatList,
@@ -27,7 +27,8 @@ import {
   reduceDeviceSelection,
 } from './src/deviceSelection';
 import type {DeviceSelectionState} from './src/deviceSelection';
-import {decideSelectionSwitch, isLiveSession} from './src/switchDecision';
+import {isLiveSession} from './src/switchDecision';
+import {useLiveInputSwitch} from './src/useLiveInputSwitch';
 import type {AudioDeviceIdentity} from './src/types';
 import {
   AUDIO_MODE_CHOICES,
@@ -140,12 +141,7 @@ function App(): React.JSX.Element {
         log('error', 'Nearby Devices denied; Bluetooth recording not started (phone mic remains available)');
         return;
       }
-      const base = buildRecorderConfig(state);
-      const config = {
-        ...base,
-        selectedStableId: selection.selectedStableId,
-        channelCount: selection.selectedStableId === null ? base.channelCount : 1,
-      };
+      const config = buildRecorderConfig(state, selection);
       log('info', `start: ${JSON.stringify(config)}`);
       const next = await RobustBluetoothHeadsetVoiceNotes.startRecording(config);
       dispatch({type: 'STATE_UPDATED', state: next});
@@ -192,25 +188,18 @@ function App(): React.JSX.Element {
   // D1: a selection change during a live session re-routes it via the native
   // coordinator (pause -> route -> verify -> resume into the same file). The
   // rule lives in decideSelectionSwitch; changeSeq de-duplicates events.
-  const handledChangeSeq = useRef(selection.changeSeq);
-  const sessionPhase = rec?.phase ?? null;
-  const sessionStableId = route?.requestedStableId ?? null;
-  useEffect(() => {
-    if (selection.changeSeq === handledChangeSeq.current) {
-      return;
-    }
-    handledChangeSeq.current = selection.changeSeq;
-    const decision = decideSelectionSwitch({
-      phase: sessionPhase,
-      sessionStableId,
-      selectedStableId: selection.selectedStableId,
-      lastChange: selection.lastChange,
-    });
-    if (decision.action === 'switch') {
-      log('info', `switch input (${decision.reason}): ${decision.stableId ?? 'phone mic'}`);
-      runControl('switch', () => RobustBluetoothHeadsetVoiceNotes.switchInput(decision.stableId));
-    }
-  }, [selection.changeSeq, selection.selectedStableId, selection.lastChange, sessionPhase, sessionStableId, log, runControl]);
+  // A change made while the session is still PREPARING/AWAITING_ROUTE stays
+  // pending and is applied once the session is live (useLiveInputSwitch).
+  const performSwitch = useCallback((stableId: string | null, reason: 'user' | 'new-connection') => {
+    log('info', `switch input (${reason}): ${stableId ?? 'phone mic'}`);
+    return runControl('switch', () => RobustBluetoothHeadsetVoiceNotes.switchInput(stableId));
+  }, [log, runControl]);
+  useLiveInputSwitch({
+    selection,
+    phase: rec?.phase ?? null,
+    sessionStableId: route?.requestedStableId ?? null,
+    perform: performSwitch,
+  });
 
   const onChooseDevice = useCallback((stableId: string | null) => {
     selectionDispatch({type: 'USER_SELECT', stableId});

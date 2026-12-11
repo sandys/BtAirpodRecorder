@@ -82,6 +82,15 @@ def acceptance_events(lines: Iterable[LogLine]) -> List[dict]:
     return events
 
 
+# --------------------------------------------------------------------------- recordings
+REC_FILE_RE = re.compile(r"^rec_\d+\.m4a$")
+
+
+def parse_recordings_listing(text: str) -> List[str]:
+    """`ls -1` output of the app's external files dir -> sorted recording file names (rec_<ms>.m4a)."""
+    return sorted(n for n in (line.strip() for line in text.splitlines()) if REC_FILE_RE.match(n))
+
+
 # --------------------------------------------------------------------------- codec
 def parse_codec(lines: Iterable[LogLine]) -> dict:
     """Last `g_bt_sco_codec_type=` / `g_sco_samplerate=` / `bt_wbs=` / `bt_lc3_swb=` parameters seen."""

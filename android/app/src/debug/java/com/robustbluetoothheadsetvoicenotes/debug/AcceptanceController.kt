@@ -1,6 +1,8 @@
 package com.robustbluetoothheadsetvoicenotes.debug
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.os.Bundle
 import android.os.SystemClock
@@ -26,9 +28,13 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Debug-only command executor for the on-device acceptance harness.
  *
- * Depends ONLY on: RecorderSessionOwner.get(), RecorderCoordinator.start/pause/resume/stop/
+ * Depends ONLY on: RecorderSessionOwner.get(), RecorderCoordinator.start/pause/resume/switchInput/stop/
  * addListener/state, RecorderForegroundService.start/stop (same order as the RN bridge), and a
  * *separate, passive* BluetoothAudioRouter instance for device snapshots (it never calls select()).
+ *
+ * `switch` takes `--es stable_id <id|none>` (none = built-in microphone); a missing extra is rejected
+ * with err=MISSING_STABLE_ID, and a non-null errorCode on the returned state is reported as ok=false.
+ * `start` checks RECORD_AUDIO first and reports err=PERMISSION_DENIED instead of crashing.
  *
  * Emitted lines (tag BtRecAcceptance):
  *   STATE   seq phase requested comm recorder verified awaiting engine elapsed_ms err up_ms
@@ -110,6 +116,8 @@ object AcceptanceController {
             "up_ms" to up(),
             "comm_dev" to commKind,
             "mode" to modeName(audioManager.mode),
+            // Output file name (no directory): lets S8 prove a switch kept one file.
+            "file" to state.outputFilePath?.substringAfterLast('/'),
         )
     }
 
@@ -180,13 +188,42 @@ object AcceptanceController {
                             "sample_rate" to config.sampleRate,
                             "channels" to config.channelCount,
                         )
-                        // Same order as the RN bridge: foreground service first (app is visible now).
-                        RecorderForegroundService.start(app)
-                        val result = coordinator.start(config)
-                        if (result.phase == RecorderStatePhase.ERROR) {
+                        if (ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) !=
+                            PackageManager.PERMISSION_GRANTED
+                        ) {
+                            // A microphone foreground service without RECORD_AUDIO would crash the app.
                             ok = false
-                            err = result.errorCode
-                            runCatching { RecorderForegroundService.stop(app) }
+                            err = "PERMISSION_DENIED"
+                        } else {
+                            // Same order as the RN bridge: foreground service first (app is visible now).
+                            RecorderForegroundService.start(app)
+                            val result = coordinator.start(config)
+                            if (result.phase == RecorderStatePhase.ERROR) {
+                                ok = false
+                                err = result.errorCode
+                                runCatching { RecorderForegroundService.stop(app) }
+                            }
+                        }
+                    }
+                    "switch" -> {
+                        val raw = extras?.getString("stable_id")
+                        if (raw == null) {
+                            ok = false
+                            err = "MISSING_STABLE_ID"
+                        } else {
+                            val target = raw.takeUnless { it.isEmpty() || it.equals("none", true) }
+                            AcceptanceLog.line(
+                                "CMD",
+                                "cid" to cid,
+                                "cmd" to "switch_target",
+                                "stable" to target,
+                                "up_ms" to up(),
+                            )
+                            val result = coordinator.switchInput(target)
+                            if (result.errorCode != null) {
+                                ok = false
+                                err = result.errorCode
+                            }
                         }
                     }
                     "pause" -> coordinator.pause()
