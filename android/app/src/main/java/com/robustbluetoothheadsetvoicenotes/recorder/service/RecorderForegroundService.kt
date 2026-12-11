@@ -4,11 +4,13 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.robustbluetoothheadsetvoicenotes.R
 import com.robustbluetoothheadsetvoicenotes.recorder.model.RecorderStatePhase
@@ -18,21 +20,31 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 
 /** Foreground microphone service and notification owner for the native session. */
 class RecorderForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var coordinator: RecorderCoordinator
     private var explicitStop = false
+    private var selfStopped = false
+
+    /** True while addListener replays the current state: that replay must not stop the service. */
+    private var replayingInitialState = false
 
     private val stateListener = RecorderCoordinator.StateListener { state ->
-        when (state.phase) {
-            RecorderStatePhase.RECORDING -> notifyState(getString(R.string.rec_notif_title))
-            RecorderStatePhase.PAUSED_ROUTE_LOST ->
-                notifyState(getString(R.string.rec_notif_route_lost))
-            RecorderStatePhase.PAUSED -> notifyState(getString(R.string.rec_notif_paused))
-            else -> Unit
+        if (!replayingInitialState) {
+            when (state.phase) {
+                RecorderStatePhase.RECORDING -> notifyState(getString(R.string.rec_notif_title))
+                RecorderStatePhase.PAUSED_ROUTE_LOST ->
+                    notifyState(getString(R.string.rec_notif_route_lost))
+                RecorderStatePhase.PAUSED -> notifyState(getString(R.string.rec_notif_paused))
+                RecorderStatePhase.ERROR -> {
+                    notifyError(state.errorMessage ?: state.errorCode)
+                    finishIfStill(RecorderStatePhase.ERROR)
+                }
+                RecorderStatePhase.IDLE -> finishIfStill(RecorderStatePhase.IDLE)
+                else -> Unit
+            }
         }
     }
 
@@ -40,7 +52,24 @@ class RecorderForegroundService : Service() {
         super.onCreate()
         createChannel()
         coordinator = RecorderSessionOwner.get(this)
-        coordinator.addListener(stateListener)
+        replayingInitialState = true
+        try {
+            coordinator.addListener(stateListener)
+        } finally {
+            replayingInitialState = false
+        }
+    }
+
+    /**
+     * The session ended (IDLE) or failed (ERROR): the service has no reason to stay
+     * in the foreground. Re-checked against the live phase because the listener
+     * callback is posted and a new session may already have started.
+     */
+    private fun finishIfStill(phase: RecorderStatePhase) {
+        if (coordinator.state.phase != phase || selfStopped) return
+        selfStopped = true
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -60,11 +89,39 @@ class RecorderForegroundService : Service() {
     }
 
     private fun startInForeground() {
-        startForeground(
-            NOTIF_ID,
-            buildNotification(getString(R.string.rec_notif_title)),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-        )
+        val failure: Exception? = try {
+            startForeground(
+                NOTIF_ID,
+                buildNotification(getString(R.string.rec_notif_title)),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+            )
+            null
+        } catch (e: ForegroundServiceStartNotAllowedException) {
+            e
+        } catch (e: SecurityException) {
+            e
+        }
+        if (failure != null) {
+            val message = "Could not start the foreground recording service: " +
+                (failure.message ?: failure.javaClass.simpleName)
+            Log.e(TAG, message, failure)
+            selfStopped = true
+            // Active session -> terminated safely; idle -> published as ERROR.
+            coordinator.reportFailure("FOREGROUND_SERVICE_FAILED", message)
+            stopSelf()
+        }
+    }
+
+    /** Persistent, non-ongoing notification so a failed session is not silently dropped. */
+    private fun notifyError(text: String?) {
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(text ?: getString(R.string.rec_notif_error))
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setAutoCancel(true)
+            .build()
+        (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .notify(ERROR_NOTIF_ID, notification)
     }
 
     private fun notifyState(text: String) {
@@ -104,8 +161,12 @@ class RecorderForegroundService : Service() {
 
     override fun onDestroy() {
         coordinator.removeListener(stateListener)
-        if (!explicitStop) {
-            runBlocking(Dispatchers.IO) { coordinator.stop() }
+        val phase = coordinator.state.phase
+        val sessionActive = phase != RecorderStatePhase.IDLE && phase != RecorderStatePhase.ERROR
+        if (!explicitStop && sessionActive) {
+            // Never block the main thread (start() may hold the coordinator mutex
+            // for seconds): stop on the coordinator's process-level scope.
+            coordinator.requestStop()
         }
         scope.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -117,6 +178,8 @@ class RecorderForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "recorder_channel"
         const val NOTIF_ID = 1001
+        const val ERROR_NOTIF_ID = 1002
+        private const val TAG = "RecorderService"
         const val ACTION_STOP = "com.robustbluetoothheadsetvoicenotes.action.STOP"
         const val ACTION_PAUSE = "com.robustbluetoothheadsetvoicenotes.action.PAUSE"
 

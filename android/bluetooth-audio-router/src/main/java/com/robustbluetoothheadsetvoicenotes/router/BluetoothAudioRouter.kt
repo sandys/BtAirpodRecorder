@@ -41,7 +41,8 @@ public class BluetoothAudioRouter public constructor(
     private val routeController: CommunicationRouteController =
         CommunicationRouteController(audioManager, handler)
     private val listeners = CopyOnWriteArrayList<Listener>()
-    private var started: Boolean = false
+    private val lifecycleLock = Any()
+    @Volatile private var started: Boolean = false
 
     private val deviceListener = AudioDeviceRegistry.Listener { publish() }
 
@@ -49,18 +50,28 @@ public class BluetoothAudioRouter public constructor(
         routeController.onRouteChanged = { publish() }
     }
 
-    public fun start(listener: Listener? = null): Unit { listener?.let(listeners::addIfAbsent)
-    if (!started) {
-        started = true
-        registry.register(deviceListener)
-    } else {
-        listener?.onRouterChanged(snapshot())
-    } }
+    public fun start(listener: Listener? = null): Unit {
+        listener?.let(listeners::addIfAbsent)
+        val firstStart = synchronized(lifecycleLock) {
+            val first = !started
+            started = true
+            first
+        }
+        if (firstStart) {
+            registry.register(deviceListener)
+        } else {
+            listener?.onRouterChanged(snapshot())
+        }
+    }
 
-    public fun addListener(listener: Listener): Unit { listeners.addIfAbsent(listener)
-    listener.onRouterChanged(snapshot()) }
+    public fun addListener(listener: Listener): Unit {
+        listeners.addIfAbsent(listener)
+        listener.onRouterChanged(snapshot())
+    }
 
-    public fun removeListener(listener: Listener): Unit { listeners.remove(listener) }
+    public fun removeListener(listener: Listener): Unit {
+        listeners.remove(listener)
+    }
 
     public fun snapshot(): Snapshot = Snapshot(
         registry.snapshot(),
@@ -111,15 +122,17 @@ public class BluetoothAudioRouter public constructor(
         awaitingCommunicationConfirmation,
     )
 
-    public fun clear(): Unit { routeController.clear()
-    routeController.onRouteChanged = { publish() }
-    publish() }
+    public fun clear(): Unit {
+        routeController.clear()
+        routeController.onRouteChanged = { publish() }
+        publish()
+    }
 
     override fun close() {
+        synchronized(lifecycleLock) { started = false }
         listeners.clear()
         registry.close()
         routeController.close()
-        started = false
     }
 
     private fun publish() {

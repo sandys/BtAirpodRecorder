@@ -67,8 +67,17 @@ object RecorderStateMachine {
         }
     }
 
+    /** A successful user pause clears any stale rejected-switch / failure message (G6). */
     fun pausedByUser(prev: RecorderState): RecorderState =
-        prev.copy(phase = RecorderStatePhase.PAUSED)
+        prev.copy(phase = RecorderStatePhase.PAUSED, errorCode = null, errorMessage = null)
+
+    /** Drops a stale error without changing phase or route (e.g. a no-op switch, G6). */
+    fun errorCleared(prev: RecorderState): RecorderState =
+        if (prev.errorCode == null && prev.errorMessage == null) {
+            prev
+        } else {
+            prev.copy(errorCode = null, errorMessage = null)
+        }
 
     fun pausedByRouteLoss(prev: RecorderState): RecorderState =
         prev.copy(

@@ -23,6 +23,13 @@ import com.robustbluetoothheadsetvoicenotes.recorder.model.RecorderStatePhase
  * just became available again (unavailable -> available edge). It never
  * resumes onto another device, never after a user pause, and never for the
  * phone-mic session.
+ *
+ * G4 auto-resume retry ([autoResumeRetryDelayMs]): the D1b edge fires once. If the
+ * route cannot be confirmed when the device comes back, the coordinator retries
+ * up to [AUTO_RESUME_MAX_RETRIES] more times with exponential backoff
+ * (1 s, 2 s, 4 s) while the session is still PAUSED_ROUTE_LOST and its device is
+ * still available. A user action (pause/resume/switch), stop, device removal or a
+ * different phase ends the retries.
  */
 object RecorderRoutePolicy {
     const val CODE_SWITCH_NOT_ALLOWED: String = "SWITCH_NOT_ALLOWED"
@@ -30,6 +37,10 @@ object RecorderRoutePolicy {
     const val CODE_BLUETOOTH_PERMISSION_DENIED: String = "BLUETOOTH_PERMISSION_DENIED"
     const val CODE_INVALID_CONFIG: String = "INVALID_CONFIG"
     const val CODE_SWITCH_ROUTE_FAILED: String = "SWITCH_ROUTE_FAILED"
+
+    /** Retries after the initial edge-triggered auto-resume attempt (G4). */
+    const val AUTO_RESUME_MAX_RETRIES: Int = 3
+    const val AUTO_RESUME_BASE_DELAY_MS: Long = 1_000L
 
     sealed interface SwitchPlan {
         /** Target is already the session's device; nothing to do. */
@@ -119,6 +130,32 @@ object RecorderRoutePolicy {
         sessionStableId != null &&
         !wasAvailable &&
         isAvailable
+
+    /**
+     * G4: delay before the next auto-resume retry, or null to stop retrying.
+     *
+     * @param retriesDone retries already scheduled after the initial attempt (0 = none yet).
+     * @param deviceStillAvailable the session's device is still listed now.
+     * @return 1 s, 2 s, 4 s for retriesDone = 0, 1, 2; null afterwards or when the
+     *   session is no longer an auto-resumable PAUSED_ROUTE_LOST session.
+     */
+    fun autoResumeRetryDelayMs(
+        retriesDone: Int,
+        phase: RecorderStatePhase,
+        allowSameDeviceResume: Boolean,
+        sessionStableId: String?,
+        deviceStillAvailable: Boolean,
+    ): Long? = if (
+        retriesDone in 0 until AUTO_RESUME_MAX_RETRIES &&
+        phase == RecorderStatePhase.PAUSED_ROUTE_LOST &&
+        allowSameDeviceResume &&
+        sessionStableId != null &&
+        deviceStillAvailable
+    ) {
+        AUTO_RESUME_BASE_DELAY_MS shl retriesDone
+    } else {
+        null
+    }
 
     /**
      * May a PAUSED engine be resumed after re-routing to [requestedStableId]?

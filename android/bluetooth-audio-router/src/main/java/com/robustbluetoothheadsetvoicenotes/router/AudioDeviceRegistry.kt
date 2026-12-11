@@ -24,7 +24,8 @@ public class AudioDeviceRegistry public constructor(
     )
 
     private val listeners = CopyOnWriteArrayList<Listener>()
-    @Volatile private var registered: Boolean = false
+    private val registrationLock = Any()
+    private var registered: Boolean = false
 
     private val callback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -36,15 +37,23 @@ public class AudioDeviceRegistry public constructor(
         }
     }
 
-    public fun register(listener: Listener): Unit { listeners.addIfAbsent(listener)
-    if (!registered) {
-        registered = true
-        audioManager.registerAudioDeviceCallback(callback, handler)
+    public fun register(listener: Listener): Unit {
+        synchronized(registrationLock) {
+            listeners.addIfAbsent(listener)
+            if (!registered) {
+                audioManager.registerAudioDeviceCallback(callback, handler)
+                registered = true
+            }
+        }
+        listener.onDevicesChanged(snapshot())
     }
-    listener.onDevicesChanged(snapshot()) }
 
-    public fun unregister(listener: Listener): Unit { listeners.remove(listener)
-    if (listeners.isEmpty()) unregisterPlatformCallback() }
+    public fun unregister(listener: Listener): Unit {
+        synchronized(registrationLock) {
+            listeners.remove(listener)
+            if (listeners.isEmpty()) unregisterPlatformCallback()
+        }
+    }
 
     public fun inputDevices(): List<AudioDeviceIdentity> = identities(
         runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS).toList() }
@@ -85,8 +94,10 @@ public class AudioDeviceRegistry public constructor(
     )
 
     override fun close() {
-        listeners.clear()
-        unregisterPlatformCallback()
+        synchronized(registrationLock) {
+            listeners.clear()
+            unregisterPlatformCallback()
+        }
     }
 
     private fun rawCommunicationDevices(): List<AudioDeviceInfo> =
@@ -112,6 +123,7 @@ public class AudioDeviceRegistry public constructor(
         listeners.forEach { it.onDevicesChanged(current) }
     }
 
+    /** Caller must hold [registrationLock]. */
     private fun unregisterPlatformCallback() {
         if (registered) {
             registered = false

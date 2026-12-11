@@ -24,10 +24,13 @@ class MediaRecorderEngine(
 ) : RecordingEngine {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var recorder: MediaRecorder? = null
-    private var preferred: AudioDeviceInfo? = null
-    private var routeCallback: (() -> Unit)? = null
-    private var routingListener: AudioRouting.OnRoutingChangedListener? = null
+    // Written from the coordinator/IO threads, read from the main looper (routing
+    // callback) and Default threads (route evaluation): publish safely.
+    @Volatile private var recorder: MediaRecorder? = null
+    @Volatile private var preferred: AudioDeviceInfo? = null
+    @Volatile private var routeCallback: (() -> Unit)? = null
+    @Volatile private var routingListener: AudioRouting.OnRoutingChangedListener? = null
+    @Volatile private var failureListener: ((Throwable) -> Unit)? = null
 
     override fun prepare(
         outputPath: String,
@@ -38,20 +41,34 @@ class MediaRecorderEngine(
         preferredInput: AudioDeviceInfo?,
     ) {
         releaseRecorderOnly()
-        val mr = MediaRecorder(context).apply {
-            setAudioSource(audioSource)
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioChannels(channelCount)
-            setAudioSamplingRate(sampleRate)
-            setAudioEncodingBitRate(bitRate)
-            setOutputFile(outputPath)
-            prepare()
-        }
-        preferredInput?.let { mr.setPreferredDevice(it) }
-        preferred = preferredInput
+        val mr = MediaRecorder(context)
+        // Track first: any failure below is cleaned up by releaseRecorderOnly().
         recorder = mr
-        attachRoutingListener()
+        try {
+            mr.setAudioSource(audioSource)
+            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            mr.setAudioChannels(channelCount)
+            mr.setAudioSamplingRate(sampleRate)
+            mr.setAudioEncodingBitRate(bitRate)
+            mr.setOutputFile(outputPath)
+            mr.setOnErrorListener { _, what, extra ->
+                failureListener?.invoke(
+                    IllegalStateException("MediaRecorder error what=$what extra=$extra"),
+                )
+            }
+            mr.prepare()
+            preferredInput?.let { mr.setPreferredDevice(it) }
+            preferred = preferredInput
+            attachRoutingListener()
+        } catch (t: Throwable) {
+            releaseRecorderOnly()
+            throw t
+        }
+    }
+
+    override fun setFailureListener(listener: ((Throwable) -> Unit)?) {
+        failureListener = listener
     }
 
     override fun start() {
@@ -74,13 +91,16 @@ class MediaRecorderEngine(
         releaseRecorderOnly()
         preferred = null
         routeCallback = null
+        failureListener = null
     }
 
+    @Synchronized
     private fun releaseRecorderOnly() {
         recorder?.let { r ->
             routingListener?.let { listener ->
                 runCatching { r.removeOnRoutingChangedListener(listener) }
             }
+            runCatching { r.setOnErrorListener(null) }
             runCatching { r.reset() }
             runCatching { r.release() }
         }
@@ -89,7 +109,9 @@ class MediaRecorderEngine(
     }
 
     override val routedDevice: AudioDeviceIdentity?
-        get() = recorder?.routedDevice?.let { AudioDeviceIdentity.from(it) }
+        get() = recorder?.let { r ->
+            runCatching { r.routedDevice?.let { AudioDeviceIdentity.from(it) } }.getOrNull()
+        }
 
     override fun setPreferredInput(device: AudioDeviceInfo?): Boolean {
         preferred = device
@@ -101,6 +123,7 @@ class MediaRecorderEngine(
         attachRoutingListener()
     }
 
+    @Synchronized
     private fun attachRoutingListener() {
         val r = recorder ?: return
         routingListener?.let { old -> runCatching { r.removeOnRoutingChangedListener(old) } }

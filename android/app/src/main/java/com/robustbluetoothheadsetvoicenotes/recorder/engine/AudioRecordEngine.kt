@@ -31,6 +31,20 @@ import kotlin.concurrent.thread
  * is armed only from the callback, so PCM read between the actual re-patch and
  * callback delivery can still reach the encoder; that residual is callback
  * latency and cannot be closed with public APIs.
+ *
+ * Threading / lifecycle protocol (hardening A3/A15):
+ *  - Native handles are `@Volatile`; they are created in [prepare] and torn down
+ *    only by [stop]/[release].
+ *  - The pump thread never lets an exception escape: a failure is stored in
+ *    [pumpError], `running` is cleared and the [setFailureListener] callback fires
+ *    once (only for failures that were not caused by a requested stop).
+ *  - [stop] clears `running`, stops the AudioRecord (unblocking `read`), then
+ *    joins the worker for at most [WORKER_JOIN_MS]. The codec and muxer are only
+ *    touched by the caller after the worker is verifiably dead.
+ *  - If the worker is still alive after the bounded join (wedged in a native
+ *    call), the codec/muxer release is deferred to the worker's own `finally`
+ *    block ([deferredCodecRelease]); the caller never frees a codec the worker
+ *    may still use. An engine instance must not be reused after that.
  */
 class AudioRecordEngine(
     private val enableNoiseSuppressor: Boolean,
@@ -39,24 +53,35 @@ class AudioRecordEngine(
 ) : RecordingEngine {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var audioRecord: AudioRecord? = null
-    private var codec: MediaCodec? = null
-    private var muxer: MediaMuxer? = null
-    private var trackIndex = -1
-    private var muxerStarted = false
+    @Volatile private var audioRecord: AudioRecord? = null
+    @Volatile private var codec: MediaCodec? = null
+    @Volatile private var muxer: MediaMuxer? = null
+    @Volatile private var trackIndex = -1
+    @Volatile private var muxerStarted = false
 
-    private var noiseSuppressor: NoiseSuppressor? = null
-    private var echoCanceler: AcousticEchoCanceler? = null
-    private var gainControl: AutomaticGainControl? = null
-    private var routeCallback: (() -> Unit)? = null
-    private var routingListener: AudioRouting.OnRoutingChangedListener? = null
+    @Volatile private var noiseSuppressor: NoiseSuppressor? = null
+    @Volatile private var echoCanceler: AcousticEchoCanceler? = null
+    @Volatile private var gainControl: AutomaticGainControl? = null
+    @Volatile private var routeCallback: (() -> Unit)? = null
+    @Volatile private var routingListener: AudioRouting.OnRoutingChangedListener? = null
+    @Volatile private var failureListener: ((Throwable) -> Unit)? = null
 
+    /** Between a successful [start] and [stop]/[release]. */
+    private val started = AtomicBoolean(false)
+
+    /** The pump loop should keep running; cleared by [stop] and by a pump failure. */
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     private val routeSuspect = AtomicBoolean(false)
-    private var worker: Thread? = null
-    private var channels = 1
-    private var sampleRateHz = 48_000
+    private val deferredCodecRelease = AtomicBoolean(false)
+    private val teardownLock = Any()
+
+    /** Guarded by [teardownLock]: the pump thread has left [runPump]. */
+    private var workerDone = false
+    @Volatile private var worker: Thread? = null
+    @Volatile private var pumpError: Throwable? = null
+    @Volatile private var channels = 1
+    @Volatile private var sampleRateHz = 48_000
 
     val noiseSuppressorEnabled: Boolean get() = noiseSuppressor?.enabled == true
     val echoCancelerEnabled: Boolean get() = echoCanceler?.enabled == true
@@ -73,6 +98,28 @@ class AudioRecordEngine(
         preferredInput: AudioDeviceInfo?,
     ) {
         release()
+        pumpError = null
+        deferredCodecRelease.set(false)
+        try {
+            prepareResources(outputPath, sampleRate, channelCount, bitRate, audioSource, preferredInput)
+        } catch (t: Throwable) {
+            // Every resource is assigned to its field as soon as it exists, so a
+            // partial failure (AudioRecord not initialized, codec configure
+            // failure, muxer open failure) is fully released here.
+            release()
+            throw t
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
+    private fun prepareResources(
+        outputPath: String,
+        sampleRate: Int,
+        channelCount: Int,
+        bitRate: Int,
+        audioSource: Int,
+        preferredInput: AudioDeviceInfo?,
+    ) {
         sampleRateHz = sampleRate
         channels = channelCount
         val channelMask = if (channelCount == 2) {
@@ -99,11 +146,11 @@ class AudioRecordEngine(
             )
             .setBufferSizeInBytes(bufferBytes)
             .build()
+        audioRecord = record
         check(record.state == AudioRecord.STATE_INITIALIZED) {
             "AudioRecord failed to initialize"
         }
         preferredInput?.let { record.setPreferredDevice(it) }
-        audioRecord = record
         attachEffects(record.audioSessionId)
         attachRoutingListener()
 
@@ -116,9 +163,9 @@ class AudioRecordEngine(
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, bufferBytes)
         }
-        codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
-            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        }
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        codec = encoder
+        encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         muxer = MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
     }
 
@@ -137,15 +184,44 @@ class AudioRecordEngine(
     override fun start() {
         val record = audioRecord ?: error("AudioRecord not prepared")
         val encoder = codec ?: error("MediaCodec not prepared")
-        encoder.start()
-        record.startRecording()
-        check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-            "AudioRecord did not enter recording state"
+        try {
+            encoder.start()
+            record.startRecording()
+            check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                "AudioRecord did not enter recording state"
+            }
+        } catch (t: Throwable) {
+            runCatching { record.stop() }
+            throw t // the coordinator releases the engine
         }
+        pumpError = null
+        synchronized(teardownLock) { workerDone = false }
         running.set(true)
+        started.set(true)
         paused.set(false)
         routeSuspect.set(false)
-        worker = thread(name = "RobustBluetoothHeadsetVoiceNotes-AAC-pump", start = true) { pump() }
+        worker = thread(name = "RobustBluetoothHeadsetVoiceNotes-AAC-pump", start = true) {
+            runPump()
+        }
+    }
+
+    /** Pump thread entry: never lets an exception escape (it would kill the process). */
+    private fun runPump() {
+        try {
+            pump()
+        } catch (t: Throwable) {
+            pumpError = t
+            // Only an unrequested failure is reported; during a requested stop the
+            // error surfaces through stop() instead.
+            if (running.getAndSet(false)) {
+                runCatching { failureListener?.invoke(t) }
+            }
+        } finally {
+            synchronized(teardownLock) {
+                workerDone = true
+                if (deferredCodecRelease.get()) releaseCodecAndMuxer()
+            }
+        }
     }
 
     private fun pump() {
@@ -154,6 +230,7 @@ class AudioRecordEngine(
         val pcm = ByteArray(4096)
         val info = MediaCodec.BufferInfo()
         var presentationUs = 0L
+        var failedReads = 0
         val bytesPerSecond = sampleRateHz * channels * 2L
 
         while (running.get()) {
@@ -162,7 +239,21 @@ class AudioRecordEngine(
                 continue
             }
             val read = record.read(pcm, 0, pcm.size, AudioRecord.READ_BLOCKING)
-            if (read <= 0) continue
+            if (read < 0) {
+                // A read racing with pause()/stop() may fail briefly; a persistent
+                // failure (dead object, invalid operation while not paused) is fatal.
+                if (!running.get()) break // stop requested: go flush the encoder
+                if (read == AudioRecord.ERROR_DEAD_OBJECT) {
+                    throw IllegalStateException("AudioRecord died (ERROR_DEAD_OBJECT)")
+                }
+                if (!paused.get() && ++failedReads > MAX_FAILED_READS) {
+                    throw IllegalStateException("AudioRecord.read failed repeatedly ($read)")
+                }
+                Thread.sleep(5)
+                continue
+            }
+            failedReads = 0
+            if (read == 0) continue
             // Route changed and not yet re-verified: drain AudioRecord but do not
             // encode, and do not advance presentationUs (the span is simply absent).
             if (routeSuspect.get()) continue
@@ -238,27 +329,63 @@ class AudioRecordEngine(
 
     override fun resume() {
         check(running.get()) { "AudioRecord is not recording" }
-        audioRecord?.startRecording() ?: error("AudioRecord not prepared")
+        val record = audioRecord ?: error("AudioRecord not prepared")
+        record.startRecording()
         // The coordinator verifies the route before and after resume; start clean.
         routeSuspect.set(false)
         paused.set(false)
     }
 
+    override fun setFailureListener(listener: ((Throwable) -> Unit)?) {
+        failureListener = listener
+    }
+
+    /**
+     * Finalizes the M4A. Throws if the worker could not be stopped in time, if no
+     * frame was ever encoded (muxer never started: too-short recording) or if the
+     * muxer failed to finalize; the coordinator then deletes the file. A pump
+     * failure that left a finalizable muxer is not an error here: everything
+     * written before the failure is kept.
+     */
     override fun stop() {
-        if (!running.getAndSet(false)) return
-        paused.set(false)
+        if (!started.getAndSet(false)) return
+        running.set(false)
         runCatching { audioRecord?.stop() }
-        runCatching { worker?.join(2_500) }
+        if (!joinWorker()) {
+            // Never free a codec the worker may still be using: it releases the
+            // codec/muxer itself when it finally exits.
+            releaseCodecAndMuxerWhenWorkerDone()
+            throw IllegalStateException("Encoder worker did not stop in time; output not finalized")
+        }
         worker = null
         runCatching { codec?.stop() }
-        if (muxerStarted) runCatching { muxer?.stop() }
+        if (!muxerStarted) {
+            throw IllegalStateException("No audio was encoded (recording too short)", pumpError)
+        }
+        try {
+            muxer?.stop()
+        } catch (t: Throwable) {
+            throw IllegalStateException("Failed to finalize M4A", t)
+        }
+    }
+
+    /** Bounded join; true when the worker is absent or has exited. */
+    private fun joinWorker(): Boolean {
+        val w = worker ?: return true
+        if (w === Thread.currentThread()) return false
+        try {
+            w.join(WORKER_JOIN_MS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return !w.isAlive
     }
 
     override fun release() {
-        if (running.get()) stop()
+        started.set(false)
         running.set(false)
-        runCatching { worker?.join(500) }
-        worker = null
+        runCatching { audioRecord?.stop() }
+        val workerExited = joinWorker()
         audioRecord?.let { record ->
             routingListener?.let { listener ->
                 runCatching { record.removeOnRoutingChangedListener(listener) }
@@ -272,19 +399,44 @@ class AudioRecordEngine(
         echoCanceler = null
         gainControl = null
         runCatching { audioRecord?.release() }
-        runCatching { codec?.release() }
-        runCatching { muxer?.release() }
         audioRecord = null
-        codec = null
-        muxer = null
-        muxerStarted = false
-        trackIndex = -1
+        if (workerExited) {
+            worker = null
+            releaseCodecAndMuxer()
+        } else {
+            // Wedged worker: it frees the codec/muxer itself when it exits.
+            releaseCodecAndMuxerWhenWorkerDone()
+        }
         routeCallback = null
         routeSuspect.set(false)
     }
 
+    /** Defers the release to the worker's `finally` unless it has already finished. */
+    private fun releaseCodecAndMuxerWhenWorkerDone() {
+        synchronized(teardownLock) {
+            deferredCodecRelease.set(true)
+            if (workerDone) releaseCodecAndMuxer()
+        }
+    }
+
+    /** Idempotent; callable from the caller (worker dead) or from the worker's `finally`. */
+    private fun releaseCodecAndMuxer() {
+        synchronized(teardownLock) {
+            val c = codec
+            val m = muxer
+            codec = null
+            muxer = null
+            muxerStarted = false
+            trackIndex = -1
+            c?.let { runCatching { it.release() } }
+            m?.let { runCatching { it.release() } }
+        }
+    }
+
     override val routedDevice: AudioDeviceIdentity?
-        get() = audioRecord?.routedDevice?.let { AudioDeviceIdentity.from(it) }
+        get() = audioRecord?.let { record ->
+            runCatching { record.routedDevice?.let { AudioDeviceIdentity.from(it) } }.getOrNull()
+        }
 
     override fun setPreferredInput(device: AudioDeviceInfo?): Boolean =
         audioRecord?.setPreferredDevice(device) ?: false
@@ -298,6 +450,7 @@ class AudioRecordEngine(
         attachRoutingListener()
     }
 
+    @Synchronized
     private fun attachRoutingListener() {
         val record = audioRecord ?: return
         routingListener?.let { old ->
@@ -311,5 +464,11 @@ class AudioRecordEngine(
         }
         record.addOnRoutingChangedListener(listener, mainHandler)
         routingListener = listener
+    }
+
+    private companion object {
+        /** Upper bound for the worker to flush the encoder and exit (EOS 2 s + drain 2 s + slack). */
+        const val WORKER_JOIN_MS = 6_000L
+        const val MAX_FAILED_READS = 200
     }
 }

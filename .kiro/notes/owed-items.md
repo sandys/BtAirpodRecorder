@@ -5,7 +5,12 @@ Adopted defaults (my recommendations; user may override): D1 mid-recording switc
 Phone: NOT connected to the PC (usbipd shows it persisted, not present) -> on-device acceptance run WAITS for the user to plug in.
 
 ### Sub-agents
-- SA-F feature (D1/D1b/D5/D2 + switchInput bridge + tests): RUNNING job sess_7883e172-0179-44ae-bd5c-96607ba98a8c. Sent audit findings 14 and 5 to it.
+- SA-F feature: DONE, pushed dca3b3d; CI run 48827946667 green; JVM tests 47/47 (RecorderRoutePolicyTest 21, RouteLossDetectorTest 18, RouteStatus 2, Permissions 1, StateMachine 5); jest 59/59; harness 21 OK.
+  SA-F gaps -> outcomes: G1 Kotlin unverified -> RESOLVED by CI; G2 MediaRecorder routedDevice while paused -> WAITS phone; G3 wrong-device window when switching from RECORDING (MediaRecorder ungateable) -> WAITS phone + H2 adds harness S8; G4 auto-resume edge-only, no retry -> H1 bounded retry; G5 App effect untested -> H2 component test (react-test-renderer); G6 rejected-switch error lingers -> H1; G7 pick during PREPARING/AWAITING not retried -> H2.
+- H1 native hardening (A2,A3,A4,A6,A7 POM,A8,A9,A10,A11,A12,A13,A15,A18 rn,A19 guards,A20 lint,A21 tests,A22 decision text,G4,G6): RUNNING job sess_0259ed5c-bf69-49c1-8455-89b8aa989a03.
+- H2 JS/harness/debug: DONE, pushed 030458f, CI run 48830706835 green (debug hook compiled). jest 68/68, harness 44/44 (I added the S8 same-file check: the hook logs file= on STATE lines, plus a test).
+  H2 gaps -> outcomes: 1 Kotlin uncompiled -> RESOLVED (CI); stale errorCode giving ok=false -> covered by H1 G6. 2 no phone run -> WAITS phone. 3 same-file only a count -> FIXED (file= in STATE + same_file_in_state check). 4 coarse timing -> accepted, documented (log publish latency; Enter mark). 5 superseded pending pick lost to a later fallback -> accepted (the picked device disappeared; no silent switch is safer). 6 overwritten test restored -> VERIFIED identical to HEAD. 7 cosmetic. 8 nothing committed -> I committed only H2's paths.
+- Next on completion: rerun validate:js + harness tests myself, push, read CI annotations + JUnit XML, relay compile/test/lint failures to the agent, give every reported gap an outcome.
 - SA-A re-audit (read-only): DONE. Supersedes owed C1 (invalid earlier audit). Findings -> outcomes:
   A1 HIGH switchInput JS without native -> in flight in SA-F; must land together (I verify before push).
   A2 HIGH service onDestroy runBlocking(stop) on the main thread (ANR up to ~11 s) -> FIX in hardening agent H after SA-F.

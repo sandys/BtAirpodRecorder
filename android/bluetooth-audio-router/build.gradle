@@ -26,6 +26,14 @@ android {
         freeCompilerArgs += ["-Xexplicit-api=strict"]
     }
 
+    testOptions {
+        unitTests {
+            // Library tests mock AudioManager/AudioDeviceInfo; unmocked platform
+            // calls return defaults instead of throwing "Stub!".
+            returnDefaultValues = true
+        }
+    }
+
     publishing {
         singleVariant("release") {
             withSourcesJar()
@@ -37,6 +45,10 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     testImplementation("junit:junit:4.13.2")
+    // Same versions the app module already resolves for its JVM tests.
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+    testImplementation("org.mockito:mockito-core:5.12.0")
+    testImplementation("org.mockito.kotlin:mockito-kotlin:5.4.0")
 }
 
 afterEvaluate {
@@ -48,11 +60,23 @@ afterEvaluate {
                 pom {
                     name = "Bluetooth Audio Router"
                     description = "Verified public-API Android communication audio routing for API 31+."
+                    url = "https://github.com/sandys/BtAirpodRecorder"
                     licenses {
                         license {
                             name = "MIT License"
                             url = "https://opensource.org/license/mit"
                         }
+                    }
+                    developers {
+                        developer {
+                            id = "sandys"
+                            name = "Sandeep Srinivasa"
+                        }
+                    }
+                    scm {
+                        connection = "scm:git:https://github.com/sandys/BtAirpodRecorder.git"
+                        developerConnection = "scm:git:ssh://git@github.com/sandys/BtAirpodRecorder.git"
+                        url = "https://github.com/sandys/BtAirpodRecorder"
                     }
                 }
             }

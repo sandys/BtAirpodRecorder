@@ -214,4 +214,70 @@ class RecorderRoutePolicyTest {
         val paused = RecorderStateMachine.rejected(RecorderStateMachine.pausedByUser(recording), "X", "y")
         assertNull(RecorderStateMachine.resumed(paused, a, a).errorCode)
     }
+
+    // --- G6: stale errors cleared by successful user actions ---
+
+    @Test
+    fun userPauseClearsStaleRejectedSwitchError() {
+        val rejected = RecorderStateMachine.rejected(recording, "SWITCH_ROUTE_FAILED", "old")
+        val paused = RecorderStateMachine.pausedByUser(rejected)
+        assertEquals(RecorderStatePhase.PAUSED, paused.phase)
+        assertNull(paused.errorCode)
+        assertNull(paused.errorMessage)
+    }
+
+    @Test
+    fun errorClearedDropsErrorButKeepsPhaseAndRoute() {
+        val rejected = RecorderStateMachine.rejected(recording, "X", "y")
+        val cleared = RecorderStateMachine.errorCleared(rejected)
+        assertNull(cleared.errorCode)
+        assertNull(cleared.errorMessage)
+        assertEquals(recording.phase, cleared.phase)
+        assertEquals(recording.route, cleared.route)
+        // No error present: identical instance (nothing to publish).
+        assertTrue(RecorderStateMachine.errorCleared(recording) === recording)
+    }
+
+    // --- G4: bounded auto-resume retries ---
+
+    private fun retry(
+        retriesDone: Int,
+        phase: RecorderStatePhase = RecorderStatePhase.PAUSED_ROUTE_LOST,
+        allow: Boolean = true,
+        session: String? = a,
+        available: Boolean = true,
+    ): Long? = RecorderRoutePolicy.autoResumeRetryDelayMs(retriesDone, phase, allow, session, available)
+
+    @Test
+    fun autoResumeRetriesBackOffOneTwoFourSecondsThenStop() {
+        assertEquals(1_000L, retry(0))
+        assertEquals(2_000L, retry(1))
+        assertEquals(4_000L, retry(2))
+        assertNull(retry(3))
+        assertNull(retry(10))
+        assertEquals(3, RecorderRoutePolicy.AUTO_RESUME_MAX_RETRIES)
+    }
+
+    @Test
+    fun autoResumeRetryStopsOnUserActionStopOrOtherPhases() {
+        // user pause / resume / switch outcomes and stop leave PAUSED_ROUTE_LOST
+        assertNull(retry(0, phase = RecorderStatePhase.PAUSED))
+        assertNull(retry(0, phase = RecorderStatePhase.RECORDING))
+        assertNull(retry(0, phase = RecorderStatePhase.STOPPING))
+        assertNull(retry(0, phase = RecorderStatePhase.IDLE))
+        assertNull(retry(0, phase = RecorderStatePhase.ERROR))
+    }
+
+    @Test
+    fun autoResumeRetryStopsWhenDeviceRemovedOrNotAllowedOrPhoneMic() {
+        assertNull(retry(0, available = false))
+        assertNull(retry(1, available = false))
+        assertNull(retry(0, allow = false))
+        assertNull(retry(0, session = null))
+    }
+
+    @Test
+    fun autoResumeRetryRejectsNegativeCounter() {
+        assertNull(retry(-1))
+    }
 }

@@ -22,7 +22,16 @@ interface RecordingEngine {
     fun start()
     fun pause()
     fun resume()
+
+    /**
+     * Finalizes the output file. Throws when the output could not be finalized
+     * (for example a recording too short to contain any frame); the caller must
+     * then treat the file as invalid and delete it. A normal return means the
+     * file is valid.
+     */
     fun stop()
+
+    /** Frees every native resource; never throws; safe after a failed [prepare]. */
     fun release()
 
     val routedDevice: AudioDeviceIdentity?
@@ -39,4 +48,13 @@ interface RecordingEngine {
      * Engines that cannot gate (see [MediaRecorderEngine]) ignore it.
      */
     fun confirmRoute() {}
+
+    /**
+     * Observe asynchronous engine failures (encoder/muxer/recorder died while
+     * recording). Invoked at most once per failure on an arbitrary thread; the
+     * engine has already stopped producing audio. The coordinator reacts by
+     * finalizing (or discarding) the file and entering ERROR / ENGINE_FAILED.
+     * Default: engines that cannot fail asynchronously ignore it.
+     */
+    fun setFailureListener(listener: ((Throwable) -> Unit)?) {}
 }

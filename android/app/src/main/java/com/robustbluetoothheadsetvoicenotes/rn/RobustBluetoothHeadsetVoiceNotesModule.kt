@@ -13,6 +13,7 @@ import com.robustbluetoothheadsetvoicenotes.recorder.model.RecorderStatePhase
 import com.robustbluetoothheadsetvoicenotes.recorder.permission.ScopedPermissions
 import com.robustbluetoothheadsetvoicenotes.recorder.service.RecorderForegroundService
 import com.robustbluetoothheadsetvoicenotes.recorder.service.RecorderSessionOwner
+import com.robustbluetoothheadsetvoicenotes.recorder.state.RecorderCoordinator
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -20,6 +21,7 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,8 +35,11 @@ class RobustBluetoothHeadsetVoiceNotesModule(
 ) : ReactContextBaseJavaModule(reactContext) {
     private val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val registry = AudioDeviceRegistry(audioManager)
-    private val coordinator = RecorderSessionOwner.get(reactContext).also { owner ->
-        owner.addListener { state -> emit("RobustBluetoothHeadsetVoiceNotes:stateChanged", RnMappers.stateToMap(state)) }
+    private val coordinator = RecorderSessionOwner.get(reactContext)
+
+    /** Kept in a field so [invalidate] can remove it (the coordinator outlives this module). */
+    private val stateListener = RecorderCoordinator.StateListener { state ->
+        emit("RobustBluetoothHeadsetVoiceNotes:stateChanged", RnMappers.stateToMap(state))
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var player: MediaPlayer? = null
@@ -46,6 +51,7 @@ class RobustBluetoothHeadsetVoiceNotesModule(
     }
 
     init {
+        coordinator.addListener(stateListener)
         registry.register(devicesListener)
     }
 
@@ -110,8 +116,40 @@ class RobustBluetoothHeadsetVoiceNotesModule(
     }
 
     @ReactMethod fun startRecording(configMap: ReadableMap, promise: Promise) {
+        // A malformed map must settle the promise, not escape the bridge thread.
+        val config = runCatching { buildConfig(configMap) }.getOrElse {
+            promise.reject("INVALID_CONFIG", it)
+            return
+        }
+        val canStartForeground = ScopedPermissions.hasRecordAudio(reactContext)
+        if (canStartForeground) {
+            runCatching { RecorderForegroundService.start(reactContext) }
+                .onFailure {
+                    promise.reject("FOREGROUND_SERVICE_FAILED", it)
+                    return
+                }
+        }
+        scope.launch {
+            try {
+                val state = coordinator.start(config)
+                if (state.phase == RecorderStatePhase.ERROR) {
+                    runCatching { RecorderForegroundService.stop(reactContext) }
+                }
+                promise.resolve(RnMappers.stateToMap(state))
+            } catch (e: CancellationException) {
+                // Module invalidated: the coordinator finishes the start on its own
+                // scope and the service stays; do not stop the service here.
+                throw e
+            } catch (t: Throwable) {
+                runCatching { RecorderForegroundService.stop(reactContext) }
+                promise.reject("START_FAILED", t)
+            }
+        }
+    }
+
+    private fun buildConfig(configMap: ReadableMap): RecorderConfig {
         val parsed = RnMappers.configFromMap(configMap)
-        val config = RecorderConfig(
+        return RecorderConfig(
             engine = enumOr(parsed.engine, RecorderEngine.MEDIA_RECORDER),
             selectedStableId = parsed.selectedStableId,
             bitRate = parsed.bitRate,
@@ -124,27 +162,6 @@ class RobustBluetoothHeadsetVoiceNotesModule(
             enableAutomaticGainControl = parsed.enableAutomaticGainControl,
             allowSameDeviceResume = parsed.allowSameDeviceResume,
         )
-        val canStartForeground = ScopedPermissions.hasRecordAudio(reactContext)
-        if (canStartForeground) {
-            runCatching { RecorderForegroundService.start(reactContext) }
-                .onFailure {
-                    promise.reject("FOREGROUND_SERVICE_FAILED", it)
-                    return
-                }
-        }
-        scope.launch {
-            runCatching { coordinator.start(config) }
-                .onSuccess { state ->
-                    if (state.phase == RecorderStatePhase.ERROR) {
-                        runCatching { RecorderForegroundService.stop(reactContext) }
-                    }
-                    promise.resolve(RnMappers.stateToMap(state))
-                }
-                .onFailure {
-                    runCatching { RecorderForegroundService.stop(reactContext) }
-                    promise.reject("START_FAILED", it)
-                }
-        }
     }
 
     @ReactMethod fun pauseRecording(promise: Promise) = launchState(promise, "PAUSE_FAILED") {
@@ -161,12 +178,15 @@ class RobustBluetoothHeadsetVoiceNotesModule(
 
     @ReactMethod fun stopRecording(promise: Promise) {
         scope.launch {
-            runCatching { coordinator.stop() }
-                .onSuccess {
-                    runCatching { RecorderForegroundService.stop(reactContext) }
-                    promise.resolve(RnMappers.stateToMap(it))
-                }
-                .onFailure { promise.reject("STOP_FAILED", it) }
+            try {
+                val state = coordinator.stop()
+                runCatching { RecorderForegroundService.stop(reactContext) }
+                promise.resolve(RnMappers.stateToMap(state))
+            } catch (e: CancellationException) {
+                throw e // coordinator.stop() still runs to completion on its own scope
+            } catch (t: Throwable) {
+                promise.reject("STOP_FAILED", t)
+            }
         }
     }
 
@@ -194,11 +214,17 @@ class RobustBluetoothHeadsetVoiceNotesModule(
         runCatching {
             val file = validatedRecording(path)
             stopPlayer()
-            player = MediaPlayer().apply {
-                setDataSource(file.absolutePath)
-                setOnCompletionListener { stopPlayer() }
-                prepare()
-                start()
+            val mediaPlayer = MediaPlayer()
+            // Assigned before prepare(): any failure below releases it via stopPlayer().
+            player = mediaPlayer
+            try {
+                mediaPlayer.setDataSource(file.absolutePath)
+                mediaPlayer.setOnCompletionListener { stopPlayer() }
+                mediaPlayer.prepare()
+                mediaPlayer.start()
+            } catch (t: Throwable) {
+                stopPlayer()
+                throw t
             }
         }.onSuccess { promise.resolve(null) }
             .onFailure { promise.reject("PLAYBACK_FAILED", it) }
@@ -231,9 +257,13 @@ class RobustBluetoothHeadsetVoiceNotesModule(
         block: suspend () -> com.robustbluetoothheadsetvoicenotes.recorder.model.RecorderState,
     ) {
         scope.launch {
-            runCatching { block() }
-                .onSuccess { promise.resolve(RnMappers.stateToMap(it)) }
-                .onFailure { promise.reject(code, it) }
+            try {
+                promise.resolve(RnMappers.stateToMap(block()))
+            } catch (e: CancellationException) {
+                throw e // the coordinator operation itself keeps running
+            } catch (t: Throwable) {
+                promise.reject(code, t)
+            }
         }
     }
 
@@ -241,7 +271,8 @@ class RobustBluetoothHeadsetVoiceNotesModule(
         runCatching { enumValueOf<T>(value) }.getOrDefault(fallback)
 
     override fun invalidate() {
-        registry.unregister(devicesListener)
+        coordinator.removeListener(stateListener)
+        registry.close() // drops our listener and unregisters the platform callback
         stopPlayer()
         scope.cancel()
         super.invalidate()
