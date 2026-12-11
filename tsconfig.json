@@ -1,0 +1,10 @@
+{
+  "extends": "@react-native/typescript-config/tsconfig.json",
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true
+  },
+  "include": ["src", "index.js", "App.tsx", "__tests__"],
+  "exclude": ["node_modules", "sources", "smali", "resources", "android", ".study"]
+}

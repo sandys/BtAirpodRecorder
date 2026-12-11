@@ -1,0 +1,69 @@
+# Owed items (update every turn)
+
+## CORRECTIONS OWED TO THE USER (state explicitly)
+- C1: My first audit named files and packages that are NOT on disk (src/BtRecorder.ts, com.btvoicerouter, com.btvoicerecorder). The real tree is com.robustbluetoothheadsetvoicenotes(.router), src/RobustBluetoothHeadsetVoiceNotes.ts. grep finds no trace of the old names. That audit's findings are invalid for this tree; a re-audit is owed.
+- C2: My briefs to SA1/SA2/SA3 used those wrong paths. SA1 and SA2 found the real files; the correction was sent to SA1/SA3.
+- (Earlier) C0: Kotlin compile and explicit-API compliance were never compiler-verified.
+
+## User decisions received
+- Q4 answered: earbuds in and out of the case. Q1 YES: route-loss fix. Q2: no build image yet; tests first. Q3: no Samsung recordings. Q5: device selector on the main screen (bottom sheet), auto-switch to a newly connected device, manual override, always available.
+
+## Sub-agent results
+### SA1 route-loss fix: DONE (my review: logic correct; Kotlin UNCOMPILED, tests UNRUN)
+- New RouteLossDecision {KeepRecording, PauseNow, Pending(untilMs)}; RouteLossDetector.evaluate(); shouldPauseOnLoss kept as a wrapper; BUILTIN_MIC_PREFIX const.
+- Coordinator: onRouteSignal watches built-in sessions too; PauseNow pauses at once under the mutex; Pending rechecks.
+- AudioRecordEngine: routeSuspect gate armed by OnRoutingChanged, drops PCM, clears on confirmRoute/start/resume/release. MediaRecorder cannot gate (KDoc). RecordingEngine.confirmRoute() default no-op.
+- 15 detector tests, 10 new. Decision 26 + README updated.
+- SA1 gaps/issues -> outcomes:
+  S1a Kotlin unrun -> waits on D4.
+  S1b SA1's "earlier report" (policy table, R5 recommendation, gaps) never reached me; only the summary did -> I reviewed the code directly; R5 recommendation is MISSING -> I own it: 16 kHz for SCO, deferred until on-device measurement.
+  S1c Caller grep must be rerun after the other agents finish -> owed after SA3.
+  S1d (my review) Comm-device drop arrives about 250 ms BEFORE the re-patch (Samsung capture: SCO state 10 at 15:44:39.336, re-patch .590), yet the policy debounces comm-only loss 1.5 s, so MediaRecorder still records the wrong device between re-patch and callback -> ASK USER (D5).
+  S1e (my review) While Pending, the AudioRecord gate stays armed only if the routing callback fired; comm flaps with the correct recorder route drop no PCM (fine), but an armed gate drops PCM for up to 1.5 s -> acceptable tradeoff, documented.
+  S1f (my review) routeLossJob is mutated from the main thread and the Default dispatcher without volatile/mutex (pre-existing pattern) -> fix later in the re-audit; low risk.
+### SA2 device selector: DONE (my rerun: tsc 0, jest 37/37, eslint 0)
+- src/deviceSelection.ts reducer + 15 tests; selector card + Modal bottom sheet in App.tsx; native devicesChanged event in rn module (UNCOMPILED).
+- SA2 gaps -> outcomes:
+  S2-1 wrong paths -> my error (C1/C2), corrected.
+  S2-2 Kotlin event uncompiled -> waits on D4.
+  S2-3 UI not run on device -> waits on an APK build (user deferred).
+  S2-4 List flicker re-selects a device over a manual pick -> part of D2; recommend a short native-side debounce.
+  S2-5 Mid-recording re-routing not implemented -> D1.
+  S2-6 isSource=false for communication devices -> CORRECT (availableCommunicationDevices are sinks); no action.
+  S2-7 consoleReducer selectedStableId / SELECT_DEVICE now dead, still tested -> I'll remove it after SA3 to avoid churn; owed.
+### SA3 acceptance harness: DONE (my rerun: 21/21 unittests OK, before and after my edits)
+- Files: android/app/src/debug/{AndroidManifest.xml, AcceptanceActivity.kt, AcceptanceController.kt, AcceptanceLog.kt} (UNCOMPILED); tools/adb-docker/acceptance/{parsers,scenarios,replay,adbdriver,run_acceptance}.py, test_parsers.py, test_replay.py, README.md.
+- Hook: debug-only exported Activity guarded by android.permission.DUMP (only shell/system can launch); `am start -W -n com.robustbluetoothheadsetvoicenotes/...debug.AcceptanceActivity --es cmd start|pause|resume|stop|state|devices`; log tag BtRecAcceptance.
+- Scenarios S1-S7; the replay proves the parsers on the real Samsung captures; our app's scenario logic is tested only on synthetic input. The live runner has NEVER run.
+- SA3 gaps -> outcomes:
+  S3-1 package names -> same as C1/C2; corrected.
+  S3-2 the builtin->SCO race is 247 ms patch-to-patch (255 ms track->SCO); my "360 ms" was measured from MediaRecorderJNI start (.312->.674 = 362 ms). Both are true for different start points -> clarify to the user.
+  S3-3 Samsung startup not always racy (rec 1 direct SCO 15 ms; rec 3 sat 9.6 s on the built-in mic because BT was not up) -> noted; S2 handles both.
+  S3-4 Samsung leak shape: the persistent leak is mBtScoOnByApp=true (legacy startBluetoothSco); the RouteClient for uid 10338 was transient. My notes/answer said "RouteClient persists" -> CORRECTION owed to the user; S6 asserts both.
+  S3-5 SA3 claims the rec-2 SCO route was set by telecom uid 1000; SA-A said the platform BtHelper set it on the HFP VR SCO state. CONFLICT, unresolved -> waits for S7 on our app (it measures who sets the route); does not change our design.
+  S3-6 S3 default 2000 ms was sized for the old debounce -> FIXED by me: default 500 ms in scenarios.py/run_acceptance.py/README; the Samsung replay now asserts FAIL at the default (748 ms) and PASS at 1000 ms.
+  S3-7 "S5 will fail: onRouteSignal ignores built-in" -> STALE (SA3 read the code before SA1's fix); README updated.
+  S3-8 Hook uncompiled; FGS-from-Activity on Android 14/One UI unverified; depends on coordinator public signatures (checked: start/pause/resume/stop/state/addListener unchanged after SA1) -> the build waits on the user.
+  S3-9 Live runner never executed; adb dump latency may exceed 1 s -> waits on an APK build.
+  S3-10 Digital-silence heuristic can't distinguish a user not speaking -> operator confirms; documented.
+  S3-11 S4 relies on manual resume (no auto-resume in the coordinator) -> matches current design; auto-resume is a product decision (Samsung auto-resumes) -> include in D1.
+  S3-12 Replay inputs are personal data -> read-only, MACs masked.
+- S1c (caller re-grep after all agents) DONE: debug hook + rn module use only public coordinator functions; shouldPauseOnLoss has no other callers.
+- S2-7 partly FIXED by me: the diagnostic export reported selectedStableId=null (misleading). buildDiagnosticExport(state, selection) now reports the live selection + origin; App passes it; new jest test. Removing the dead legacy console-reducer selection state is still owed (cleanup only).
+- My checks after the edits: tsc 0, jest 38/38, eslint 0, acceptance unittest 21/21.
+
+## Open decisions (asked)
+- D1 mid-recording device change: recommend pause -> re-route -> verify -> resume into the same file.
+- D2 override rule + flicker debounce (recommend newest-connected wins incl. same-earbud reconnect; ~1 s debounce on list changes).
+- D3 confirm the meaning of "tests from other repos".
+- D4 JDK Docker image to run the Kotlin tests (or push to GitHub, where .github/workflows/validate.yml runs the JVM tests; the workspace is not a git repo).
+- D5 treat a comm-device change away from the selected device as PauseNow (early warning, about 250 ms before the re-patch)? Recommend yes for MediaRecorder, and arm the AudioRecord gate.
+
+## Carried gaps from the Samsung analysis (outcomes recorded earlier)
+A1 waits; A2/B1 waits; A3 -> SA3; A4/B3/B7 closed (user); A5 answered; A6/B5/B6 answered; A7 never quoted; B2 -> SA3; B4 -> SA3; B8 waits; B9 unused; B10/B11 unusable.
+
+## Reconciliation items
+R1 mode A/B -> SA3 S7 (needs an APK). R2/R3 -> SA1 done. R4 pre-match samples -> partly addressed by the gate (AudioRecord only). R5 -> S1b. R6 -> SA3 S6. R7 -> D4.
+
+## Older open
+- verify.py reattach/resend branches not exercised live; usbip attach does not survive a replug.

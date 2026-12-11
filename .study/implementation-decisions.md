@@ -1,0 +1,106 @@
+# Implementation decisions
+
+Decided: 2026-10-19, after inspecting the supplied comparison archive.
+
+1. **Minimum API 31, target/compile current installed SDK where possible.** Android 12 is the required floor and provides communication-device routing.
+2. **Strict public APIs.** No Samsung `sem*`, hidden methods, reflection, private audio parameters, or privileged permissions.
+3. **No Bluetooth scan permission.** The app routes already-connected audio devices and does not discover/pair arbitrary devices. Requesting SCAN as Bluetooth Voice Recorder 1.0 does would be unnecessary.
+4. **Permission degradation.** `RECORD_AUDIO` is required to capture. `BLUETOOTH_CONNECT` is requested only for Bluetooth details/routing; denial leaves built-in-mic recording available.
+5. **Three-stage route truth.** Track requested device, `AudioManager.communicationDevice`, and recorder `routedDevice`. Bluetooth-active UI requires matching communication and recorder routes.
+6. **A2DP is never an input.** It may appear in output diagnostics but cannot be selected as a recording source.
+7. **Route before recorder.** Request and confirm communication routing before preparing/starting either engine. The comparison app’s immediate start is explicitly rejected.
+8. **Preferred is not actual.** `setPreferredDevice` success is advisory; only `getRoutedDevice` proves capture routing.
+9. **No silent fallback.** Confirmed loss while recording causes a debounced pause. Resume is allowed only after the same stable device identity returns and both routing layers reconfirm it.
+10. **Two engines, one coordinator.** MediaRecorder provides a direct AAC/M4A path. AudioRecord uses PCM -> MediaCodec AAC -> MediaMuxer M4A and supports real public audio effects.
+11. **Honest controls.** The console exposes Android device type/capabilities, audio mode/source, requested format, effects availability, and route evidence. It never claims codec, ANC, “AI,” gain, or quality changes that cannot be measured.
+12. **Foreground service ownership.** Kotlin service state outlives the React view, supports notification stop/pause, and owns route cleanup.
+13. **App-private output first.** Avoid storage permissions; recordings live under app external files. Sharing/export can use FileProvider later.
+14. **Hardware validation remains mandatory.** Automated tests can prove state-machine and API use, but Galaxy S25/Pixel tests are required to prove physical microphone choice and headset-specific behavior.
+15. **Displayed/selected device is not proof.** The second comparison app identifies the correct product name but loses the selected address before routing. The exact stable identity must flow from UI selection through communication request, preferred-device request, recorder verification, metadata, and reconnection.
+16. **Route-request Boolean is not confirmation.** `setCommunicationDevice(true)` enters a waiting state; only a matching communication callback/snapshot advances to recorder preparation.
+17. **Audio source is not physical routing.** `VOICE_COMMUNICATION` may affect processing but cannot substitute for selected-device and routed-device checks.
+
+---
+
+## Independent audit (2026-10-19, `audit_fix` stage)
+
+An independent audit inspected every created file against the plan. Findings and
+fixes:
+
+### Verified correct
+- **Public-API discipline (API 31–36).** The communication route uses
+  `AudioManager.setCommunicationDevice` / `getCommunicationDevice` /
+  `clearCommunicationDevice` / `getAvailableCommunicationDevices` /
+  `addOnCommunicationDeviceChangedListener` (all API 31+, consistent with
+  `minSdk 31`). `AudioDeviceInfo.getAddress()` (API 28+) is guarded by minSdk.
+  No `sem*`, hidden, reflection, or private APIs appear in our source
+  (`android/app/src/main`, `src/`, `App.tsx`). `BLUETOOTH_SCAN` appears only in
+  the decompiled Samsung APK under `resources/` and in our comments stating we
+  do **not** request it.
+- **React Native registration.** `RobustBluetoothHeadsetVoiceNotesPackage` is added to
+  `MainApplication.getPackages()`; module name `RobustBluetoothHeadsetVoiceNotes` matches the JS
+  `NativeModules.RobustBluetoothHeadsetVoiceNotes`; component `RobustBluetoothHeadsetVoiceNotes` matches
+  `app.json`, `AppRegistry.registerComponent`, `MainActivity.getMainComponentName`,
+  and `settings.gradle` `rootProject.name`. `addListener`/`removeListeners`
+  no-ops are present for `NativeEventEmitter`.
+- **Manifest / foreground service.** `FOREGROUND_SERVICE`,
+  `FOREGROUND_SERVICE_MICROPHONE`, `POST_NOTIFICATIONS`, `RECORD_AUDIO`,
+  `MODIFY_AUDIO_SETTINGS`, `BLUETOOTH_CONNECT` are declared; the `<service>` has
+  `foregroundServiceType="microphone"` and `startForeground` passes
+  `FOREGROUND_SERVICE_TYPE_MICROPHONE`. No `BLUETOOTH_SCAN`.
+- **Route-confirmation invariants.** `RouteStatus.verifiedOnRequestedDevice`
+  requires `requested == communication == recorderRouted` for a selected device.
+  For explicit phone-mic capture it requires the recorder-routed type to be
+  `TYPE_BUILTIN_MIC` after communication selection is cleared.
+- **No silent fallback.** Verification failure tears down the engine and clears
+  the route, producing `ERROR` (`ROUTE_VERIFICATION_FAILED` /
+  `ROUTE_REQUEST_FAILED` / `DEVICE_UNAVAILABLE`). Proven by
+  `RecorderStateMachineTest` and `RouteStatusTest`.
+- **Same-device resume.** `RouteLossDetector.canResumeSameDevice` only resumes
+  when the exact stable id returns and both layers reconfirm; rejects a
+  different device or an un-routed recorder. Debounced loss pause covered by
+  `RouteLossDetectorTest`.
+- **Concurrency / cleanup.** All coordinator transitions run under a
+  `kotlinx.coroutines.sync.Mutex`; route-loss re-checks phase under the same
+  lock before pausing. Engines expose idempotent `release()`; the controller’s
+  `clear()` is symmetric (listener removed, communication device cleared, audio
+  mode restored).
+- **TypeScript correctness.** `tsc --noEmit` exits 0 with `strict` **and**
+  `noUncheckedIndexedAccess`. `jest` 22/22. `eslint` 0 errors and 0 warnings.
+
+### Fixes applied
+- **`CommunicationRouteController.requestRoute(timeoutMs)` ignored its own
+  timeout.** The caller-supplied `timeoutMs` was not forwarded to
+  `suspendOnConfirmation`, so the 8 s default was always used. Fixed to forward
+  the parameter positionally.
+
+### Known limitations (hardware-only; cannot be closed in this environment)
+- **AudioRecord pause continuity.** Pause now stops hardware capture before the
+  pump waits, preventing an internal-buffer backlog; resume restarts capture
+  while preserving encoded timestamps. Live Galaxy S25 / Pixel continuity still
+  requires microphone testing.
+- **No Android SDK / JDK / emulator here.** The Kotlin module was audited
+  statically (reading source + AST), not compiled. Gradle/AGP are configured
+  (`compileSdk 35`, `minSdk 31`, `target 35`) but a real build and the Galaxy
+  S25 / Pixel physical tests (decision 14) remain mandatory and were not
+  possible (devices not connected).
+
+### Dependency / cache hygiene (verified)
+- No `npm install` run during the audit; validations ran the local
+  `node_modules/.bin` binaries directly.
+- `$HOME/.gradle` does not exist (Gradle cache is project-local under
+  `.cache/gradle`, which is git-ignored).
+- `$HOME/.npm/_cacache` mtime is 2025-11-19 (untouched). The only recent
+  `$HOME/.npm/_logs` entries belong to an unrelated project (argv shows
+  `vitest run src` and `e2e/*.spec.ts`), not this jest-based project.
+- `.gitignore` ignores `.cache/`, `.gradle/`, `node_modules/`, and Android build
+  outputs.
+18. **Built-in route proof is recorder-level.** After clearing explicit communication selection, Android may still report a policy-selected communication output in communication mode. Phone-mic success therefore requires actual `getRoutedDevice().type == TYPE_BUILTIN_MIC`; it does not require the unrelated communication output snapshot to be null.
+19. **Recorder routing is asynchronous too.** After starting either engine, the coordinator waits up to 3 seconds for matching `getRoutedDevice`; communication confirmation alone cannot enter RECORDING.
+20. **One route-loss signal is sufficient.** Device, communication, and recorder callbacks start a cancellable 1.5-second timer that rechecks both route layers before pausing; a second platform callback is not required.
+21. **Permissions are action-scoped.** Launch does not prompt. Microphone-only and Enable Bluetooth inputs are separate actions; `never_ask_again` is surfaced and app settings is available.
+22. **Native session and files outlive the React view.** Service and bridge share `RecorderSessionOwner`; notification actions control it, and app-private `.m4a` listing/playback canonicalizes paths.
+23. **Routing is a publishable Android library.** `android/bluetooth-audio-router` owns device discovery, exact identities, communication-route confirmation, Bluetooth permission policy, route truth, and route-loss policy. It has no React Native or recorder dependency; consumers provide their recorder's actual routed-device ID.
+24. **The app consumes, never duplicates, routing logic.** App model aliases and coordinator/diagnostics imports point to `com.robustbluetoothheadsetvoicenotes.router`; duplicate registry/controller/detector implementations were removed.
+25. **Commit and CI validation are fail-closed.** The versioned pre-commit hook and GitHub workflow run JS checks plus library/app JVM tests, lint, AAR/local-publication smoke test, and APK assembly. The local hook fails when JDK 17/SDK 35 are absent; GitHub Actions provisions them. Caches remain project-local, and the ignored wrapper JAR is reconstructed from the pinned React Native Gradle plugin.
+26. **Wrong-device capture pauses immediately; only unproven loss is debounced (refines 9 and 20).** Live Galaxy S25+ evidence (Samsung Voice Recorder, soundcore Liberty 5 Pro, HFP/SCO mSBC 16 kHz): when SCO drops mid-recording AudioFlinger re-patches the same live input stream to `AUDIO_DEVICE_IN_BUILTIN_MIC` within ~250 ms and audio keeps flowing, so a 1.5 s debounce would write ~1.5 s of phone-mic audio into a "Bluetooth" file. `RouteLossDetector.evaluate` now returns `RouteLossDecision` (`KeepRecording` / `PauseNow` / `Pending(untilMs)`): a known recorder-routed identity that is not the expected route (requested stable id; any `BUILTIN_MIC:` id for a null request) is `PauseNow` with no debounce; communication-only loss or an unknown (`null`) recorder route is `Pending` for 1500 ms then `PauseNow`; both good is `KeepRecording` and resets pending. Built-in-mic sessions are now watched (a Bluetooth device connecting mid-recording can move the input). `RecorderCoordinator.onRouteSignal` evaluates for both session kinds, pauses under the mutex on `PauseNow` (re-evaluated inside the lock), and re-checks right after start/resume. `AudioRecordEngine` additionally drops PCM from the routing callback until the coordinator calls `confirmRoute()` or pauses (PTS not advanced, so the span is absent, not silent). **Residual window:** the callback arrives after the re-patch, so PCM read between the re-patch and callback delivery (typically tens to a few hundred ms) can still be written; AudioRecord gating cannot reach it and `MediaRecorder` cannot be gated at all. Mid-recording user device switching is intentionally unchanged (pending user decision). Covered by `RouteLossDetectorTest`; Kotlin tests were written without a JDK/SDK and are unrun, and the behavior needs Galaxy S25+ hardware validation (decision 14).

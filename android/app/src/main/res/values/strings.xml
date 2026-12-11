@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Robust-Bluetooth-Headset-VoiceNotes</string>
+    <string name="rec_notif_channel">Recording</string>
+    <string name="rec_notif_title">Recording audio</string>
+    <string name="rec_notif_paused">Recording paused</string>
+    <string name="rec_notif_route_lost">Bluetooth route lost — recording paused</string>
+    <string name="rec_notif_pause">Pause</string>
+    <string name="rec_notif_stop">Stop and save</string>
+    <string name="rec_notif_channel_description">Active microphone recording controls</string>
+</resources>

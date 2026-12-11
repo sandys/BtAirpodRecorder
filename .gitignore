@@ -1,0 +1,41 @@
+# ---- Project-local caches (never write to $HOME) ----
+.cache/
+.gradle/
+# Keep the decompiled evidence and study notes in the repo:
+#   resources/ sources/ smali/ .study/  are intentionally NOT ignored.
+
+# ---- Node / React Native ----
+node_modules/
+npm-debug.log*
+yarn-error.log
+.metro-health-check*
+.expo/
+
+# ---- Android / Gradle build outputs ----
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.cxx/
+*.keystore
+!debug.keystore
+*.iml
+.idea/
+
+# ---- Kotlin / Java build ----
+**/build/
+*.class
+# Native (CMake) build output and Kotlin daemon session state, in any module
+**/.cxx/
+**/.kotlin/
+# Python bytecode
+__pycache__/
+
+# ---- Misc ----
+*.log
+.DS_Store
+# Large evidence archive (kept locally, not committed)
+voice-recorder.zip
+android/gradle/wrapper/gradle-wrapper.jar
+# Device logcat dumps (personal phone data)
+tools/adb-docker/logs/

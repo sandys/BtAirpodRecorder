@@ -1,0 +1,26 @@
+pluginManagement {
+    includeBuild(
+        file(
+            providers.exec {
+                workingDir(rootDir)
+                commandLine("node", "--print", "require.resolve('@react-native/gradle-plugin/package.json')")
+            }.standardOutput.asText.get().trim()
+        ).getParentFile().toString()
+    )
+}
+plugins { id("com.facebook.react.settings") }
+extensions.configure(com.facebook.react.ReactSettingsExtension) { ex -> ex.autolinkLibrariesFromCommand() }
+
+rootProject.name = "Robust-Bluetooth-Headset-VoiceNotes"
+include(":app")
+include(":bluetooth-audio-router")
+
+// Substitutes the buildscript classpath dependency on react-native-gradle-plugin.
+includeBuild(
+    file(
+        providers.exec {
+            workingDir(rootDir)
+            commandLine("node", "--print", "require.resolve('@react-native/gradle-plugin/package.json')")
+        }.standardOutput.asText.get().trim()
+    ).getParentFile().toString()
+)

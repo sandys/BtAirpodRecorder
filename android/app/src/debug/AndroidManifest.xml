@@ -1,0 +1,29 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!--
+      DEBUG-ONLY acceptance hook (merged only into the debug variant; release is untouched).
+
+      Why an Activity and not a BroadcastReceiver / exported=false:
+      * `adb shell am start` runs as uid 2000 (shell). Shell may NOT start a component that is
+        android:exported="false" (Permission Denial), so exported=false is unusable from adb.
+      * Therefore the component is exported but guarded by android:permission="android.permission.DUMP".
+        DUMP is signature|privileged|development: the shell holds it, no ordinary third-party app can be
+        granted it, so only adb/shell (or the system) can launch this activity. A uid check inside the
+        Activity is not possible with public API (Activity.getLaunchedFromUid is @hide), so the manifest
+        permission is the enforcement point.
+      * An Activity (not a background broadcast) is used because starting a microphone foreground
+        service / opening the mic from the background is blocked on Android 12+/14+
+        (ForegroundServiceStartNotAllowedException, while-in-use RECORD_AUDIO). `am start` is exempt from
+        background-activity-start limits and puts our app in the foreground for the FGS start.
+        The screen must be on and unlocked.
+      Contract: see tools/adb-docker/acceptance/README.md
+    -->
+    <application>
+        <activity
+            android:name="com.robustbluetoothheadsetvoicenotes.debug.AcceptanceActivity"
+            android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    </application>
+</manifest>

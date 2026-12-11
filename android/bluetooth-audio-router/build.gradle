@@ -1,0 +1,67 @@
+plugins {
+    id "com.android.library"
+    id "org.jetbrains.kotlin.android"
+    id "maven-publish"
+}
+
+group = providers.gradleProperty("ROUTER_GROUP").orElse("com.robustbluetoothheadsetvoicenotes").get()
+version = providers.gradleProperty("ROUTER_VERSION").orElse("0.1.0").get()
+
+android {
+    namespace "com.robustbluetoothheadsetvoicenotes.router"
+    compileSdk rootProject.ext.compileSdkVersion
+
+    defaultConfig {
+        minSdk rootProject.ext.minSdkVersion
+        consumerProguardFiles "consumer-rules.pro"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+        freeCompilerArgs += ["-Xexplicit-api=strict"]
+    }
+
+    publishing {
+        singleVariant("release") {
+            withSourcesJar()
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    testImplementation("junit:junit:4.13.2")
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            release(MavenPublication) {
+                from components.release
+                artifactId = "bluetooth-audio-router"
+                pom {
+                    name = "Bluetooth Audio Router"
+                    description = "Verified public-API Android communication audio routing for API 31+."
+                    licenses {
+                        license {
+                            name = "MIT License"
+                            url = "https://opensource.org/license/mit"
+                        }
+                    }
+                }
+            }
+        }
+        repositories {
+            maven {
+                name = "localProject"
+                url = layout.buildDirectory.dir("repo")
+            }
+        }
+    }
+}
