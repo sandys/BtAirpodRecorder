@@ -13,15 +13,16 @@ public sealed interface RouteLossDecision {
 
     /**
      * Pause the recorder immediately. Either the recorder is demonstrably capturing
-     * from the wrong device (wrong-device audio is already being written) or a
-     * pending communication-only loss outlived its debounce.
+     * from the wrong device, the communication route is no longer confirmed on
+     * the requested device (it drops before the recorder is re-patched), or a
+     * pending unknown-recorder-route window outlived its debounce.
      */
     public object PauseNow : RouteLossDecision {
         override fun toString(): String = "PauseNow"
     }
 
     /**
-     * Possible loss with no wrong-device audio proven yet. Re-evaluate at
+     * Recorder route unknown (null) and no wrong-device evidence yet. Re-evaluate at
      * [untilMs] (same clock as the `nowMs` passed to the detector); if the loss
      * persists the detector then returns [PauseNow].
      */

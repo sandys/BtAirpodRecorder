@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useReducer, useState} from 'react';
+import React, {useCallback, useEffect, useReducer, useRef, useState} from 'react';
 import {
   Button,
   FlatList,
@@ -27,6 +27,7 @@ import {
   reduceDeviceSelection,
 } from './src/deviceSelection';
 import type {DeviceSelectionState} from './src/deviceSelection';
+import {decideSelectionSwitch, isLiveSession} from './src/switchDecision';
 import type {AudioDeviceIdentity} from './src/types';
 import {
   AUDIO_MODE_CHOICES,
@@ -66,7 +67,15 @@ function App(): React.JSX.Element {
       ]);
       dispatch({type: 'DEVICES_LOADED', comm, input, output});
       if (syncSelection) {
-        selectionDispatch({type: 'DEVICES_UPDATED', devices: comm});
+        selectionDispatch({type: 'DEVICES_UPDATED', devices: comm, nowMs: Date.now()});
+        // A live native session outlives the UI: adopt its device instead of
+        // treating the JS-side initial pick as a mid-recording change.
+        if (isLiveSession(recorderState.phase)) {
+          selectionDispatch({
+            type: 'ADOPT_SESSION_DEVICE',
+            stableId: recorderState.route.requestedStableId,
+          });
+        }
       }
       setRecordings(saved);
       dispatch({type: 'DIAGNOSTICS_UPDATED', diagnostics});
@@ -92,7 +101,7 @@ function App(): React.JSX.Element {
     const devicesSubscription = RobustBluetoothHeadsetVoiceNotesEvents?.addListener(
       RECORDER_EVENT.DEVICES_CHANGED,
       (devices: AudioDeviceIdentity[]) => {
-        selectionDispatch({type: 'DEVICES_UPDATED', devices});
+        selectionDispatch({type: 'DEVICES_UPDATED', devices, nowMs: Date.now()});
         refresh();
       },
     );
@@ -156,7 +165,11 @@ function App(): React.JSX.Element {
     try {
       const next = await call();
       dispatch({type: 'STATE_UPDATED', state: next});
-      log('info', `${name}: ${next.phase}`);
+      if (next.errorCode) {
+        log('error', `${name}: ${next.phase} ${next.errorCode}: ${next.errorMessage ?? ''}`);
+      } else {
+        log('info', `${name}: ${next.phase}`);
+      }
       if (name === 'stop') {
         await refresh();
       }
@@ -176,13 +189,33 @@ function App(): React.JSX.Element {
   const activeStableId = route?.requestedStableId ?? null;
   const pendingNextDevice = recordingActive && selection.selectedStableId !== activeStableId;
 
+  // D1: a selection change during a live session re-routes it via the native
+  // coordinator (pause -> route -> verify -> resume into the same file). The
+  // rule lives in decideSelectionSwitch; changeSeq de-duplicates events.
+  const handledChangeSeq = useRef(selection.changeSeq);
+  const sessionPhase = rec?.phase ?? null;
+  const sessionStableId = route?.requestedStableId ?? null;
+  useEffect(() => {
+    if (selection.changeSeq === handledChangeSeq.current) {
+      return;
+    }
+    handledChangeSeq.current = selection.changeSeq;
+    const decision = decideSelectionSwitch({
+      phase: sessionPhase,
+      sessionStableId,
+      selectedStableId: selection.selectedStableId,
+      lastChange: selection.lastChange,
+    });
+    if (decision.action === 'switch') {
+      log('info', `switch input (${decision.reason}): ${decision.stableId ?? 'phone mic'}`);
+      runControl('switch', () => RobustBluetoothHeadsetVoiceNotes.switchInput(decision.stableId));
+    }
+  }, [selection.changeSeq, selection.selectedStableId, selection.lastChange, sessionPhase, sessionStableId, log, runControl]);
+
   const onChooseDevice = useCallback((stableId: string | null) => {
     selectionDispatch({type: 'USER_SELECT', stableId});
     setSheetOpen(false);
-    if (recordingActive) {
-      applySelectionDuringRecording(stableId);
-    }
-  }, [recordingActive]);
+  }, []);
 
   return (
     <SafeAreaView style={styles.root}>
@@ -326,14 +359,6 @@ function App(): React.JSX.Element {
   );
 }
 
-/**
- * TODO(mid-recording-routing): the user has not decided what a device change
- * during RECORDING/PAUSED should do (re-route live, pause+resume, or apply to
- * the next recording only). Until decided this is intentionally a no-op: the
- * choice is stored in selection state and shown as "Next recording".
- */
-function applySelectionDuringRecording(_stableId: string | null): void {}
-
 function DeviceSelector({selection, recordingActive, pendingNextDevice, onOpen}: {
   selection: DeviceSelectionState;
   recordingActive: boolean;
@@ -342,7 +367,7 @@ function DeviceSelector({selection, recordingActive, pendingNextDevice, onOpen}:
 }): React.JSX.Element {
   const {name, kind} = describeSelection(selection);
   const label = `Audio input: ${name}, ${kind}.` +
-    (pendingNextDevice ? ' Applies to the next recording.' : '') + ' Double tap to change.';
+    (pendingNextDevice ? ' The live recording uses a different input.' : '') + ' Double tap to change.';
   return (
     <View style={styles.selectorWrap}>
       <Pressable
@@ -353,7 +378,7 @@ function DeviceSelector({selection, recordingActive, pendingNextDevice, onOpen}:
         style={({pressed}) => [styles.selector, pressed && styles.selectorPressed]}>
         <View style={styles.selectorText}>
           <Text style={styles.selectorCaption}>
-            {recordingActive && pendingNextDevice ? 'Next recording input' : 'Input'}
+            {recordingActive && pendingNextDevice ? 'Selected input (recording uses another)' : 'Input'}
           </Text>
           <Text style={styles.selectorName} numberOfLines={1}>{name}</Text>
           <Text style={styles.note}>

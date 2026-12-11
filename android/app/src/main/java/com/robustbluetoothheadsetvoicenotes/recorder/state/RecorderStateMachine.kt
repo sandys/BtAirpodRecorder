@@ -91,7 +91,63 @@ object RecorderStateMachine {
                 recorderRoutedStableId = recorderRoutedStableId,
                 awaitingCommunicationConfirmation = false,
             ),
+            errorCode = null,
+            errorMessage = null,
         )
+
+    /** Mid-session switch (D1): the engine was paused to re-route; not a user pause. */
+    fun pausedForSwitch(prev: RecorderState): RecorderState =
+        prev.copy(phase = RecorderStatePhase.PAUSED, errorCode = null, errorMessage = null)
+
+    /**
+     * A switch verified on BOTH layers: the new device becomes the session's
+     * requested device and [phase] is RECORDING (resumed) or PAUSED (re-routed only).
+     */
+    fun switchCommitted(
+        prev: RecorderState,
+        phase: RecorderStatePhase,
+        requestedStableId: String?,
+        communicationStableId: String?,
+        recorderRoutedStableId: String?,
+    ): RecorderState =
+        prev.copy(
+            phase = phase,
+            route = RouteStatus(
+                requestedStableId = requestedStableId,
+                communicationStableId = communicationStableId,
+                recorderRoutedStableId = recorderRoutedStableId,
+                awaitingCommunicationConfirmation = false,
+            ),
+            errorCode = null,
+            errorMessage = null,
+        )
+
+    /**
+     * A switch that could not be verified: stay paused, keep the session's
+     * requested device, report the layers as they really are.
+     */
+    fun switchFailed(
+        prev: RecorderState,
+        phase: RecorderStatePhase,
+        communicationStableId: String?,
+        recorderRoutedStableId: String?,
+        code: String,
+        message: String,
+    ): RecorderState =
+        prev.copy(
+            phase = phase,
+            route = prev.route.copy(
+                communicationStableId = communicationStableId,
+                recorderRoutedStableId = recorderRoutedStableId,
+                awaitingCommunicationConfirmation = false,
+            ),
+            errorCode = code,
+            errorMessage = message,
+        )
+
+    /** A request refused without touching the session: phase and route are unchanged. */
+    fun rejected(prev: RecorderState, code: String, message: String): RecorderState =
+        prev.copy(errorCode = code, errorMessage = message)
 
     fun stopping(prev: RecorderState): RecorderState =
         prev.copy(phase = RecorderStatePhase.STOPPING)

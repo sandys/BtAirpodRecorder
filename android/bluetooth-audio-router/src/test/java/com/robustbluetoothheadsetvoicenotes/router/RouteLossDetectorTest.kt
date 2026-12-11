@@ -9,22 +9,52 @@ public class RouteLossDetectorTest {
     private val device: String = "BLUETOOTH_SCO:AA:BB"
     private val phoneMic: String = "BUILTIN_MIC:phone#15"
 
-    // --- legacy Boolean wrapper (unchanged behavior for selected sessions) ---
+    // --- legacy Boolean wrapper ---
 
     @Test
-    public fun lossMustRemainPastDebounce() {
+    public fun unknownRecorderRouteMustRemainPastDebounce() {
         val detector = RouteLossDetector(1_000)
-        assertFalse(detector.shouldPauseOnLoss(100, device, false, null))
-        assertFalse(detector.shouldPauseOnLoss(900, device, false, null))
-        assertTrue(detector.shouldPauseOnLoss(1_200, device, false, null))
+        assertFalse(detector.shouldPauseOnLoss(100, device, true, null))
+        assertFalse(detector.shouldPauseOnLoss(900, device, true, null))
+        assertTrue(detector.shouldPauseOnLoss(1_200, device, true, null))
     }
 
     @Test
-    public fun recoveryCancelsPendingLoss() {
+    public fun recoveryCancelsPendingUnknownRoute() {
         val detector = RouteLossDetector(1_000)
-        detector.shouldPauseOnLoss(100, device, false, null)
+        detector.shouldPauseOnLoss(100, device, true, null)
         assertFalse(detector.shouldPauseOnLoss(500, device, true, device))
         assertFalse(detector.shouldPauseOnLoss(2_000, device, true, device))
+    }
+
+    // --- D5: early pause when communication leaves the requested device ---
+
+    @Test
+    public fun communicationUnconfirmedPausesImmediatelyWhenRecorderRouteStillMatches() {
+        val detector = RouteLossDetector(1_000)
+        assertEquals(RouteLossDecision.PauseNow, detector.evaluate(100, device, false, device))
+    }
+
+    @Test
+    public fun communicationUnconfirmedPausesImmediatelyWhenRecorderRouteUnknown() {
+        val detector = RouteLossDetector(1_000)
+        assertEquals(RouteLossDecision.PauseNow, detector.evaluate(100, device, false, null))
+        assertTrue(detector.shouldPauseOnLoss(100, device, false, null))
+    }
+
+    @Test
+    public fun communicationUnconfirmedPausesImmediatelyWhenRecorderAlreadyOnPhoneMic() {
+        val detector = RouteLossDetector(1_000)
+        assertEquals(RouteLossDecision.PauseNow, detector.evaluate(100, device, false, phoneMic))
+    }
+
+    @Test
+    public fun communicationPauseNowClearsPendingState() {
+        val detector = RouteLossDetector(1_000)
+        assertTrue(detector.evaluate(100, device, true, null) is RouteLossDecision.Pending)
+        assertEquals(RouteLossDecision.PauseNow, detector.evaluate(150, device, false, null))
+        // A later unknown-route window starts fresh rather than inheriting t=100.
+        assertEquals(RouteLossDecision.Pending(2_150), detector.evaluate(1_150, device, true, null))
     }
 
     // --- immediate pause on wrong recorder route ---
@@ -60,25 +90,11 @@ public class RouteLossDetectorTest {
     @Test
     public fun mismatchPauseNowIgnoresPendingState() {
         val detector = RouteLossDetector(1_000)
-        assertTrue(detector.evaluate(100, device, false, device) is RouteLossDecision.Pending)
+        assertTrue(detector.evaluate(100, device, true, null) is RouteLossDecision.Pending)
         assertEquals(RouteLossDecision.PauseNow, detector.evaluate(150, device, false, phoneMic))
     }
 
     // --- debounce only when no wrong-device audio is proven ---
-
-    @Test
-    public fun communicationOnlyLossIsDebouncedThenPauses() {
-        val detector = RouteLossDetector(1_000)
-        assertEquals(
-            RouteLossDecision.Pending(1_100),
-            detector.evaluate(100, device, false, device),
-        )
-        assertEquals(
-            RouteLossDecision.Pending(1_100),
-            detector.evaluate(900, device, false, device),
-        )
-        assertEquals(RouteLossDecision.PauseNow, detector.evaluate(1_100, device, false, device))
-    }
 
     @Test
     public fun unknownRecorderRouteIsDebouncedNotImmediate() {
@@ -99,7 +115,7 @@ public class RouteLossDetectorTest {
         val detector = RouteLossDetector()
         assertEquals(
             RouteLossDecision.Pending(10 + RouteLossDetector.DEFAULT_DEBOUNCE_MS),
-            detector.evaluate(10, device, false, device),
+            detector.evaluate(10, device, true, null),
         )
         assertEquals(1_500L, RouteLossDetector.DEFAULT_DEBOUNCE_MS)
     }
@@ -115,23 +131,23 @@ public class RouteLossDetectorTest {
     @Test
     public fun recoveryResetsPendingWindow() {
         val detector = RouteLossDetector(1_000)
-        assertTrue(detector.evaluate(100, device, false, device) is RouteLossDecision.Pending)
+        assertTrue(detector.evaluate(100, device, true, null) is RouteLossDecision.Pending)
         assertEquals(RouteLossDecision.KeepRecording, detector.evaluate(500, device, true, device))
         // A new loss starts a fresh window instead of inheriting the old start time.
         assertEquals(
             RouteLossDecision.Pending(3_000),
-            detector.evaluate(2_000, device, false, device),
+            detector.evaluate(2_000, device, true, null),
         )
     }
 
     @Test
     public fun explicitResetClearsPending() {
         val detector = RouteLossDetector(1_000)
-        detector.evaluate(100, device, false, device)
+        detector.evaluate(100, device, true, null)
         detector.reset()
         assertEquals(
             RouteLossDecision.Pending(2_500),
-            detector.evaluate(1_500, device, false, device),
+            detector.evaluate(1_500, device, true, null),
         )
     }
 

@@ -88,8 +88,14 @@ public class BluetoothAudioRouter public constructor(
         }
     }
 
+    /**
+     * Preferred capture device for [stableId]. The built-in mic is returned only
+     * for a null id (explicit phone-mic session); a non-null id that is not
+     * currently an input yields null and callers must fail fast instead of
+     * silently preferring the phone mic.
+     */
     public fun resolvePreferredInput(stableId: String?): AudioDeviceInfo? =
-        stableId?.let(registry::resolveInput) ?: registry.resolveBuiltInMic()
+        if (stableId == null) registry.resolveBuiltInMic() else registry.resolveInput(stableId)
 
     public fun isCommunicationConfirmedOn(stableId: String?): Boolean =
         routeController.isConfirmedOn(stableId)

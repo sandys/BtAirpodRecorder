@@ -26,6 +26,7 @@ interface RobustBluetoothHeadsetVoiceNotesNative {
   startRecording(config: RecorderConfig): Promise<RecorderState>;
   pauseRecording(): Promise<RecorderState>;
   resumeRecording(): Promise<RecorderState>;
+  switchInput(stableId: string | null): Promise<RecorderState>;
   stopRecording(): Promise<RecorderState>;
   listRecordings(): Promise<RecordingFile[]>;
   playRecording(path: string): Promise<void>;
@@ -70,6 +71,8 @@ export const RobustBluetoothHeadsetVoiceNotes = {
     native().startRecording(config),
   pauseRecording: async (): Promise<RecorderState> => native().pauseRecording(),
   resumeRecording: async (): Promise<RecorderState> => native().resumeRecording(),
+  switchInput: async (stableId: string | null): Promise<RecorderState> =>
+    native().switchInput(stableId),
   stopRecording: async (): Promise<RecorderState> => native().stopRecording(),
   listRecordings: async (): Promise<RecordingFile[]> => native().listRecordings(),
   playRecording: async (path: string): Promise<void> => native().playRecording(path),

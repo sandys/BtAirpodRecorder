@@ -155,6 +155,10 @@ class RobustBluetoothHeadsetVoiceNotesModule(
         coordinator.resume()
     }
 
+    /** D1: re-route a live session to [stableId] (null = phone mic); see RecorderRoutePolicy. */
+    @ReactMethod fun switchInput(stableId: String?, promise: Promise) =
+        launchState(promise, "SWITCH_FAILED") { coordinator.switchInput(stableId) }
+
     @ReactMethod fun stopRecording(promise: Promise) {
         scope.launch {
             runCatching { coordinator.stop() }

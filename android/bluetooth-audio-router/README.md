@@ -11,7 +11,7 @@ Reusable Android Kotlin library for selecting and verifying communication audio 
 - Audio-mode restoration and communication-route cleanup.
 - Feature-scoped `BLUETOOTH_CONNECT` policy; no Bluetooth scanning.
 - Three-stage `RouteStatus` verification for requested, communication, and recorder-routed identities.
-- Pure debounced route-loss and exact-same-device resume policy.
+- Pure route-loss (immediate on wrong device / lost communication route, debounced only when unproven) and exact-same-device resume policy.
 - High-level `BluetoothAudioRouter` facade plus lower-level registry/controller APIs.
 
 The library deliberately does **not** own a recorder. The consuming recorder must call its own `getRoutedDevice()` and pass that stable ID to `routeStatus()`. A communication-route request alone is not capture proof.
@@ -88,7 +88,7 @@ router.clear()
 router.close()
 ```
 
-For explicit phone-mic capture, call `select(null)`, prefer the built-in input returned by `resolvePreferredInput(null)`, and require the recorder-routed identity to start with `BUILTIN_MIC:`.
+For explicit phone-mic capture, call `select(null)`, prefer the built-in input returned by `resolvePreferredInput(null)` (`resolvePreferredInput` returns the built-in mic only for a null id; a non-null id that is not a current input returns null, so fail fast instead of recording from the phone mic), and require the recorder-routed identity to start with `BUILTIN_MIC:`.
 
 ## Route loss
 
@@ -97,8 +97,8 @@ For explicit phone-mic capture, call `select(null)`, prefer the built-in input r
 | Situation | Decision |
 | --- | --- |
 | Recorder routed to a known identity that is not the expected route (selected: the requested stable id; built-in session: any `BUILTIN_MIC:` id) | `PauseNow` — no debounce; wrong-device audio is already being captured (e.g. SCO dropped and AudioFlinger re-patched the live input to the phone mic within ~250 ms) |
-| Recorder route matches, but communication is not confirmed on the requested device (selected sessions only) | `Pending(untilMs)` for `DEFAULT_DEBOUNCE_MS` (1500 ms), then `PauseNow` |
-| Recorder route unknown (`null`) | `Pending(untilMs)`, then `PauseNow` (no proof of wrong-device audio yet) |
+| Selected session whose communication route is not confirmed on the requested device (recorder route matches or is unknown) | `PauseNow` — no debounce; the SCO/communication state drops ~250 ms before the recorder is re-patched, so this is the earliest reliable evidence |
+| Recorder route unknown (`null`) and no wrong-device evidence (selected session with communication confirmed, or built-in session) | `Pending(untilMs)` for `DEFAULT_DEBOUNCE_MS` (1500 ms), then `PauseNow` |
 | Both good | `KeepRecording`; pending window is reset |
 
 ```kotlin
@@ -109,7 +109,7 @@ when (val d = detector.evaluate(SystemClock.elapsedRealtime(), requested, commOk
 }
 ```
 
-Also call `evaluate` once right after recording starts or resumes, since callbacks that arrived earlier were likely ignored. Resume only when `canResumeSameDevice` returns true. `shouldPauseOnLoss` remains as a Boolean wrapper (`evaluate(...) == PauseNow`); note it now also evaluates built-in sessions (`requestedStableId == null`), which it previously ignored.
+Also call `evaluate` once right after recording starts or resumes, since callbacks that arrived earlier were likely ignored. Resume only when `canResumeSameDevice` returns true (unchanged semantics: device available, communication confirmed, recorder routed to the same id). Recorders whose routed device is unobservable while paused (a stopped `AudioRecord`) should instead confirm communication, resume, and verify the recorder route after resuming, pausing again on failure. `shouldPauseOnLoss` remains as a Boolean wrapper (`evaluate(...) == PauseNow`); note it now also evaluates built-in sessions (`requestedStableId == null`), which it previously ignored.
 
 Residual window: the platform routing callback is delivered after the re-patch, so some wrong-device audio can be captured before `PauseNow` is acted on. Recorders that expose raw PCM (e.g. `AudioRecord`) can drop samples from the callback until the route is re-verified; `MediaRecorder` cannot.
 
