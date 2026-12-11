@@ -150,13 +150,13 @@ class RobustBluetoothHeadsetVoiceNotesModule(
     private fun buildConfig(configMap: ReadableMap): RecorderConfig {
         val parsed = RnMappers.configFromMap(configMap)
         return RecorderConfig(
-            engine = enumOr(parsed.engine, RecorderEngine.MEDIA_RECORDER),
+            engine = enumStrict<RecorderEngine>(parsed.engine, "engine"),
             selectedStableId = parsed.selectedStableId,
             bitRate = parsed.bitRate,
             sampleRate = parsed.sampleRate,
             channelCount = parsed.channelCount,
-            audioSource = enumOr(parsed.audioSource, CaptureAudioSource.MIC),
-            audioMode = enumOr(parsed.audioMode, CaptureAudioMode.IN_COMMUNICATION),
+            audioSource = enumStrict<CaptureAudioSource>(parsed.audioSource, "audioSource"),
+            audioMode = enumStrict<CaptureAudioMode>(parsed.audioMode, "audioMode"),
             enableNoiseSuppressor = parsed.enableNoiseSuppressor,
             enableAcousticEchoCanceler = parsed.enableAcousticEchoCanceler,
             enableAutomaticGainControl = parsed.enableAutomaticGainControl,
@@ -267,8 +267,12 @@ class RobustBluetoothHeadsetVoiceNotesModule(
         }
     }
 
-    private inline fun <reified T : Enum<T>> enumOr(value: String, fallback: T): T =
-        runCatching { enumValueOf<T>(value) }.getOrDefault(fallback)
+    /** Missing keys already get defaults in RnMappers; an unknown value is a caller bug -> INVALID_CONFIG. */
+    private inline fun <reified T : Enum<T>> enumStrict(value: String, field: String): T =
+        enumValues<T>().firstOrNull { it.name == value }
+            ?: throw IllegalArgumentException(
+                "Unknown $field '$value'; expected one of ${enumValues<T>().joinToString { it.name }}",
+            )
 
     override fun invalidate() {
         coordinator.removeListener(stateListener)
