@@ -45,7 +45,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun confirmsWhenCallbackReportsTargetEvenIfDeliveredTwice() = runTest {
+    public fun confirmsWhenCallbackReportsTargetEvenIfDeliveredTwice(): Unit = runTest {
         doAnswer {
             current = deviceA
             // Deliver the matching callback twice: only one completion may win.
@@ -68,7 +68,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun timeoutRestoresModeAndClearsPendingDevice() = runTest {
+    public fun timeoutRestoresModeAndClearsPendingDevice(): Unit = runTest {
         val result = controller.requestRoute(deviceA, timeoutMs = 1_000)
 
         assertEquals(CommunicationRouteController.Result.Timeout, result)
@@ -83,7 +83,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun requestRejectedRestoresModeWithoutWaiting() = runTest {
+    public fun requestRejectedRestoresModeWithoutWaiting(): Unit = runTest {
         whenever(audioManager.setCommunicationDevice(any())).thenReturn(false)
 
         val result = controller.requestRoute(deviceA, timeoutMs = 60_000)
@@ -95,7 +95,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun unreadableTargetIsDeviceUnavailableAndRestoresMode() = runTest {
+    public fun unreadableTargetIsDeviceUnavailableAndRestoresMode(): Unit = runTest {
         val broken = mock<AudioDeviceInfo>()
         whenever(broken.type).thenThrow(IllegalStateException("device gone"))
 
@@ -107,7 +107,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun alreadyConfirmedShortCircuitsWithoutRequestOrListener() = runTest {
+    public fun alreadyConfirmedShortCircuitsWithoutRequestOrListener(): Unit = runTest {
         current = deviceA
 
         val result = controller.requestRoute(deviceA, timeoutMs = 1_000)
@@ -120,7 +120,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun builtInMicClearsDeviceAndKeepsModeUntilClear() = runTest {
+    public fun builtInMicClearsDeviceAndKeepsModeUntilClear(): Unit = runTest {
         val result = controller.requestRoute(null, timeoutMs = 1_000)
 
         assertEquals(CommunicationRouteController.Result.BuiltInMic, result)
@@ -129,7 +129,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun clearRestoresSavedModeExactlyOnce() = runTest {
+    public fun clearRestoresSavedModeExactlyOnce(): Unit = runTest {
         controller.requestRoute(null, timeoutMs = 1_000)
         controller.requestRoute(null, timeoutMs = 1_000) // second request must not re-save the mode
 
@@ -141,7 +141,7 @@ public class CommunicationRouteControllerTest {
     }
 
     @Test
-    public fun concurrentRequestsAreSerialized() = runTest {
+    public fun concurrentRequestsAreSerialized(): Unit = runTest {
         val first = async { controller.requestRoute(deviceA, timeoutMs = 1_000) }
         val second = async { controller.requestRoute(deviceB, timeoutMs = 1_000) }
 

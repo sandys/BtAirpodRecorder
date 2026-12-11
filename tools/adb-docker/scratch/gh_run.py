@@ -51,7 +51,8 @@ for j in get(f"{API}/actions/runs/{run_id}/jobs")["jobs"]:
     if anns:
         print("  ANNOTATIONS:")
         for a in anns:
-            print(f"    [{a['annotation_level']}] {a.get('title') or ''}: {a['message'][:400]}")
+            loc = f"{a['path']}:{a['start_line']} " if a.get("path") and a["path"] != ".github" else ""
+            print(f"    [{a['annotation_level']}] {loc}{a.get('title') or ''}: {a['message'][:400]}")
 arts = get(f"{API}/actions/runs/{run_id}/artifacts")["artifacts"]
 print("\nARTIFACTS:")
 for a in arts:
