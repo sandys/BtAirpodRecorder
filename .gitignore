@@ -1,8 +1,12 @@
 # ---- Project-local caches (never write to $HOME) ----
 .cache/
 .gradle/
-# Keep the decompiled evidence and study notes in the repo:
-#   resources/ sources/ smali/ .study/  are intentionally NOT ignored.
+# Decompiled third-party (Samsung Voice Recorder) evidence: local only, never
+# published. The full original history, including these trees, is kept in the
+# local-only branch `local/with-decompiled-evidence` (do not push it).
+/sources/
+/smali/
+/resources/
 
 # ---- Node / React Native ----
 node_modules/

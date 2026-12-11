@@ -1,7 +1,12 @@
 # Owed items (update every turn)
 
-## CI (GitHub Actions) - current task
-- Repo: public github.com/sandys/BtAirpodRecorder; the user pushed 9a177f9+ebab506 to main, including the decompiled Samsung APK (sources/smali/resources). FLAGGED: proprietary third-party code is now public; removal needs a history rewrite + force push (destructive) -> ASK USER.
+## Decompiled Samsung evidence (user decision, done)
+- Removed from ALL commits on main via git filter-repo (--refs main --invert-paths sources/ smali/ resources/); force-pushed.
+- Kept locally: files on disk (gitignored /sources/ /smali/ /resources/), original history in the LOCAL-ONLY branch `local/with-decompiled-evidence` (e2908ce6). NEVER push that branch or use `git push --all`/`--mirror`.
+- Residual: GitHub may still serve the old commits by SHA (9a177f98, ebab5067, 7cdcf251, 2592ea98, e2908ce6) and old Actions runs reference them. A full purge needs GitHub Support (or deleting and recreating the repo) -> told the user.
+
+## CI (GitHub Actions)
+- Repo: public github.com/sandys/BtAirpodRecorder. Note: commit SHAs below are PRE-REWRITE; main was rewritten (see above).
 - Baseline run 48776995784 (ebab506): success, 259 s, Gradle step 215 s. FOUND (correction to earlier claims): all Kotlin compiled on CI, router JVM tests 18/18 and app 5/5 passed, lint warnings only. "Kotlin unrun" is no longer true for ebab506.
 - Baseline defects found: APK was app-debug-unsigned.apk (not installable); debug APK needs Metro (no JS bundle); NDK 27.1 not preinstalled (downloaded each run); 4 ABIs built; no Gradle/npm cache; third-party setup-android action; Node 20 not in the tool cache.
 - Changes: workflow rewritten (setup-gradle v6 enhanced cache, setup-node npm cache, no setup-android, Node 24, keystore cache + keytool, arm64-only, bundleJsInDebug, ci_report.py evidence annotations, APK signed/bundle check, python harness tests); ndk 27.3.13750724; app/build.gradle bundleJsInDebug property; validate-native.sh honours GRADLE_USER_HOME and passes args; docs.
@@ -10,7 +15,7 @@
   - run 48805675625 (2592ea9, warm cache): success 138 s (baseline 262 s), Gradle 58 s (baseline 215 s), 92 executed/68 FROM-CACHE; SDK downloads: none; keystore restored (create skipped); same cert SHA-256 2a164b55... as the cold run (stable key); tests 15+2+1 router and 5 app passed (JUnit XML); lint 8+1 warnings; artifacts app-debug-apk 12.5 MB zipped, android-build-outputs.
 - Open:
   - D-CI1 install the CI APK on the S25+ to prove it launches without Metro -> ASK USER (recommend yes; reversible).
-  - D-CI2 decompiled Samsung code is public in history -> ASK USER (removal = history rewrite + force push).
+  - D-CI2 decompiled Samsung code public -> DONE (removed from main history; see top section).
   - Gradle 8.10.2 "out of date" notice -> waits: RN 0.76.5 pins Gradle 8.10.x; upgrading Gradle means a React Native upgrade.
   - setup-gradle "enhanced" cache uses a proprietary (free for public repos) component -> user choice; `cache-provider: basic` is a one-line switch (slower incremental).
   - Lint warnings: StaticFieldLeak RecorderSessionOwner.kt:12, GradleDependency, DataExtractionRules, RedundantLabel, ObsoleteSdkInt, UnusedResources x3 -> fold into the owed re-audit.
