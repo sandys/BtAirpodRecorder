@@ -46,6 +46,12 @@ for j in get(f"{API}/actions/runs/{run_id}/jobs")["jobs"]:
     for s in j.get("steps", []):
         print(f"  {s['number']:>2} {s['conclusion'] or s['status']:<10} "
               f"{secs(s['started_at'], s['completed_at']):>6}  {s['name']}")
+    # Job id == check-run id; annotations are public for public repos.
+    anns = get(f"{API}/check-runs/{j['id']}/annotations")
+    if anns:
+        print("  ANNOTATIONS:")
+        for a in anns:
+            print(f"    [{a['annotation_level']}] {a.get('title') or ''}: {a['message'][:400]}")
 arts = get(f"{API}/actions/runs/{run_id}/artifacts")["artifacts"]
 print("\nARTIFACTS:")
 for a in arts:

@@ -25,6 +25,15 @@ android {
 
     namespace "com.robustbluetoothheadsetvoicenotes"
 
+    // React Native sets only the CMake path, so AGP would default to CMake 3.22.1
+    // (not preinstalled on GitHub's ubuntu-24.04 image, so CI downloaded it).
+    // Pin the image's preinstalled CMake; override with -PcmakeVersion=<x.y.z>.
+    externalNativeBuild {
+        cmake {
+            version project.findProperty("cmakeVersion")?.toString() ?: "3.31.5"
+        }
+    }
+
     defaultConfig {
         applicationId "com.robustbluetoothheadsetvoicenotes"
         minSdkVersion rootProject.ext.minSdkVersion
