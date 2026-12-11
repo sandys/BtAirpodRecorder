@@ -67,6 +67,27 @@ def gradle_summary(path):
     tests = re.findall(r"(\d+) tests? completed, (\d+) failed", text)
     if tests:
         notice("Gradle tests", f"failures reported: {tests}")
+    report_failures(text)
+
+
+def report_failures(text):
+    """Surface compile/test/lint failures as public annotations (logs need auth; annotations don't)."""
+    root = os.environ.get("GITHUB_WORKSPACE", "")
+    # Kotlin compiler: "e: file:///abs/path/File.kt:12:5 message"
+    for f, line, col, msg in re.findall(r"^e: (?:file://)?(\S+?\.kts?):(\d+):(\d+) (.+)$", text, re.M)[:15]:
+        rel = os.path.relpath(f, root) if root and f.startswith(root) else f
+        print(f"::error file={rel},line={line},col={col},title=Kotlin compile::{msg.strip()}")
+    # Failed JUnit tests: "ClassName > testName FAILED" followed by the exception line
+    for cls, name, exc in re.findall(r"^(\S+) > (.+?) FAILED\n\s+(.+)$", text, re.M)[:15]:
+        print(f"::error title=Test failed::{cls}.{name}: {exc.strip()}")
+    # Gradle's summary block(s)
+    for block in re.findall(r"\* What went wrong:\n(.*?)(?:\n\* Try:|\Z)", text, re.S)[:3]:
+        lines = [l.strip() for l in block.strip().splitlines() if l.strip()][:12]
+        print(f"::error title=Gradle failure::{' | '.join(lines)[:1800]}")
+    # Android lint errors: "path:line: Error: message [Id]"
+    for f, line, msg in re.findall(r"^(\S+?):(\d+): Error: (.+)$", text, re.M)[:10]:
+        print(f"::error file={os.path.relpath(f, root) if root and f.startswith(root) else f},line={line},"
+              f"title=Lint::{msg.strip()}")
 
 
 def apk_check(apk):
