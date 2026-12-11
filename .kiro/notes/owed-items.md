@@ -1,5 +1,36 @@
 # Owed items (update every turn)
 
+## Session: "continue on ur work" (user said ignore the old-commit purge; repo is fine)
+Adopted defaults (my recommendations; user may override): D1 mid-recording switch = pause -> route -> verify both layers -> resume same file; D1b auto-resume only for the SAME device, never onto a fallback, never after a user pause; D5 comm-route loss on a selected session = PauseNow; D2 device-list reappear < 1000 ms is not a new connection. D4 RESOLVED: CI now compiles Kotlin and runs JVM tests.
+Phone: NOT connected to the PC (usbipd shows it persisted, not present) -> on-device acceptance run WAITS for the user to plug in.
+
+### Sub-agents
+- SA-F feature (D1/D1b/D5/D2 + switchInput bridge + tests): RUNNING job sess_7883e172-0179-44ae-bd5c-96607ba98a8c. Sent audit findings 14 and 5 to it.
+- SA-A re-audit (read-only): DONE. Supersedes owed C1 (invalid earlier audit). Findings -> outcomes:
+  A1 HIGH switchInput JS without native -> in flight in SA-F; must land together (I verify before push).
+  A2 HIGH service onDestroy runBlocking(stop) on the main thread (ANR up to ~11 s) -> FIX in hardening agent H after SA-F.
+  A3 HIGH AudioRecord pump thread has no try/catch (process crash); release() joins 500 ms then frees the codec -> H.
+  A4 HIGH cancellation of module scope mid-start leaves mode/route/engine/file and phase stuck -> H (NonCancellable or coordinator-owned scope + cleanup).
+  A5 MED resolvePreferredInput falls back to the built-in mic for an unresolved non-null id -> SENT to SA-F.
+  A6 MED CommunicationRouteController: mode set before validation; no restore on Timeout/Rejected; requestRoute not serialized; double-resume risk -> H.
+  A7 MED POM lacks url/scm/developers; no javadoc jar/signing/remote repo -> H adds url/scm/developers; javadoc/signing/Central WAIT (no publishing target requested; needs credentials).
+  A8 MED engine prepare() leaks on partial failure (MediaRecorder, AudioRecord, MediaCodec) -> H.
+  A9 MED module never removes its coordinator listener; registry not closed -> H.
+  A10 MED routeLossJob race -> H (AtomicReference).
+  A11 MED stop() blocked behind a slow start(), no cancel -> H.
+  A12 MED service: startForeground unguarded (SecurityException / FGS-not-allowed), no stop on IDLE/ERROR, stale notification -> H.
+  A13 LOW-MED pause failure -> ERROR leaves the engine recording; failed stop leaves a corrupt file -> H.
+  A14 LOW-MED (likely real) resume pre-check on a paused AudioRecord routedDevice (null) -> SENT to SA-F.
+  A15 LOW-MED engine fields not volatile across threads -> H.
+  A16 LOW CI: keystore cache shared with PRs -> FIXED (main-only restore; throwaway key otherwise); cancel-in-progress on main -> FIXED; no release-manifest guard for the debug hook -> FIXED (processReleaseMainManifest + ci_report manifest-check, tested locally 3/3); action pins by major tag not SHA -> WAITS (first-party/Gradle actions; SHA pinning adds maintenance; revisit if supply-chain policy needed); paths-ignore 300-file limit -> documented, acceptable.
+  A17 LOW debug hook: no RECORD_AUDIO guard before the FGS start -> H.
+  A18 LOW playRecording MediaPlayer leak on prepare failure; configFromMap throws outside runCatching (promise never settled); duplicate AudioDeviceRegistry in the module -> H.
+  A19 LOW registry register/unregister atomicity, started non-volatile, unguarded AudioDeviceIdentity.from in confirmedCommunicationDevice, stableId fallback collisions -> H (guards); the stableId collision WAITS for hardware data (address normally present with BLUETOOTH_CONNECT).
+  A20 LOW legacy consoleReducer selection dead state; StaticFieldLeak false positive (suppress with justification); DataExtractionRules / RedundantLabel; GradleDependency -> H (deps bump WAITS: RN 0.76 compatibility).
+  A21 TESTS missing for identity, controller, coordinator, engines -> H adds JVM tests for pure/extractable parts (stableId construction, controller with fakes if feasible).
+  A22 DOCS decision 26 says "unrun" and "switching unchanged" -> SA-F/H update; notes C1 -> superseded.
+  Audit gaps: hardware behaviour unverified (finding 14 timing etc.) -> waits on the phone; the audit did not run builds -> CI does.
+
 ## Decompiled Samsung evidence (user decision, done)
 - Removed from ALL commits on main via git filter-repo (--refs main --invert-paths sources/ smali/ resources/); force-pushed.
 - Kept locally: files on disk (gitignored /sources/ /smali/ /resources/), original history in the LOCAL-ONLY branch `local/with-decompiled-evidence` (e2908ce6). NEVER push that branch or use `git push --all`/`--mirror`.

@@ -19,7 +19,8 @@ permissions:
 
 concurrency:
   group: validate-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel main builds: they are the only ones that write the Gradle cache.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build:
@@ -65,15 +66,18 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      # A stable debug signing key, so successive CI APKs install over each other.
-      - name: Restore CI debug signing key
+      # A stable debug signing key for main, so successive main APKs install over
+      # each other. PRs and other branches never restore it: they sign with a
+      # throwaway key generated in the next step.
+      - name: Restore CI debug signing key (main only)
         id: debug-keystore
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/cache@v6
         with:
           path: android/app/debug.keystore
           key: ci-debug-keystore-v1
 
-      - name: Create CI debug signing key
+      - name: Create debug signing key (throwaway unless restored)
         if: steps.debug-keystore.outputs.cache-hit != 'true'
         run: >-
           keytool -genkeypair -keystore android/app/debug.keystore
@@ -102,6 +106,9 @@ jobs:
 
       - name: Verify debug APK is signed and standalone
         run: python3 scripts/ci_report.py apk-check android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Verify the debug test hook cannot ship in release
+        run: python3 scripts/ci_report.py manifest-check android/app/build/intermediates
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v7

@@ -43,4 +43,5 @@ chmod +x ./gradlew
   :app:lintDebug \
   :bluetooth-audio-router:assembleRelease \
   :bluetooth-audio-router:publishReleasePublicationToLocalProjectRepository \
+  :app:processReleaseMainManifest \
   :app:assembleDebug

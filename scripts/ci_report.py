@@ -8,6 +8,7 @@ verified for this open-source repo without a token.
   ci_report.py sdk-diff <before.json>           report packages the build downloaded
   ci_report.py gradle-summary <gradle.log>      report executed/from-cache/up-to-date tasks
   ci_report.py apk-check <app.apk>              require signed, standalone APK; report ABIs
+  ci_report.py manifest-check <intermediates>   debug hook in debug manifest, not in release
 """
 import json
 import os
@@ -92,12 +93,33 @@ def apk_check(apk):
         sys.exit(1)
 
 
+def manifest_check(intermediates):
+    """Debug merged manifest must contain the acceptance hook; release must not."""
+    hook = "debug.AcceptanceActivity"
+    found = {}
+    for variant in ("debug", "release"):
+        paths = [os.path.join(d, f) for d, _, files in os.walk(intermediates) for f in files
+                 if f == "AndroidManifest.xml" and f"{os.sep}merged_manifest{os.sep}" in d + os.sep
+                 and f"{os.sep}{variant}{os.sep}" in d + os.sep]
+        if not paths:
+            error("Manifest check", f"no merged {variant} manifest under {intermediates}")
+            sys.exit(1)
+        found[variant] = any(hook in open(p, errors="replace").read() for p in paths)
+    if not found["debug"]:
+        error("Manifest check", "acceptance hook missing from the debug manifest (check is not testing anything)")
+        sys.exit(1)
+    if found["release"]:
+        error("Manifest check", "debug acceptance hook is present in the RELEASE manifest")
+        sys.exit(1)
+    notice("Manifest check", "acceptance hook present in debug, absent from release merged manifest")
+
+
 def main():
     if len(sys.argv) != 3:
         print(__doc__)
         sys.exit(2)
     cmd, arg = sys.argv[1], sys.argv[2]
-    {"sdk-snapshot": sdk_snapshot, "sdk-diff": sdk_diff,
+    {"sdk-snapshot": sdk_snapshot, "sdk-diff": sdk_diff, "manifest-check": manifest_check,
      "gradle-summary": gradle_summary, "apk-check": apk_check}[cmd](arg)
 
 
