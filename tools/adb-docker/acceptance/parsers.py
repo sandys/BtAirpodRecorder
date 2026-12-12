@@ -66,7 +66,8 @@ def parse_acceptance_line(msg: str) -> Optional[dict]:
     for p in parts[1:]:
         if "=" in p:
             k, v = p.split("=", 1)
-            out[k] = v
+            # DEVICE/COMM lines carry a device `kind=` field: never let it overwrite the line type.
+            out["dev_kind" if k == "kind" else k] = v
     return out
 
 

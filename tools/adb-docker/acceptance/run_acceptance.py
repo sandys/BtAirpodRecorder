@@ -86,7 +86,7 @@ def start_extras(a, stable, mode, engine=None) -> dict:
 
 def pick_bt_device(devs: List[dict]):
     for d in devs:
-        if d.get("list") == "comm" and d.get("kind", "").startswith(("BLUETOOTH_SCO", "BLE_HEADSET")):
+        if d.get("list") == "comm" and d.get("dev_kind", "").startswith(("BLUETOOTH_SCO", "BLE_HEADSET")):
             return d["stable"]
     return None
 

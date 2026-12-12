@@ -49,6 +49,26 @@ class Helpers(unittest.TestCase):
         self.assertEqual((e["kind"], e["phase"], e["verified"]), ("STATE", "PAUSED_ROUTE_LOST", "false"))
         self.assertIsNone(P.parse_acceptance_line("hello world"))
 
+    def test_device_line_kind_field_does_not_overwrite_line_type(self):
+        # Regression (first live run): DEVICE lines carry kind=<device kind>; it replaced the line type,
+        # so no DEVICE event was ever found and the harness reported "no BT device".
+        e = P.parse_acceptance_line("DEVICE list=comm stable=BLUETOOTH_SCO:AA kind=BLUETOOTH_SCO product=Buds")
+        self.assertEqual((e["kind"], e["dev_kind"], e["list"]), ("DEVICE", "BLUETOOTH_SCO", "comm"))
+
+    def test_calibrate_clock_quotes_the_date_format(self):
+        # Regression: an unquoted format reached `date` as two args, calibration silently stayed 0.
+        seen = []
+
+        class FakeAdb(D.Adb):
+            def shell(self, *args, timeout=60):
+                seen.append(args)
+                return "2026-12-12 13:01:26.559445823\n"
+
+        offset = FakeAdb("S", "c").calibrate_clock()
+        self.assertEqual(len(seen[0]), 1)
+        self.assertIn("'+%Y-%m-%d %H:%M:%S.%N'", seen[0][0])
+        self.assertNotEqual(offset.total_seconds(), 0.0)
+
     def test_logcat_line(self):
         ll = P.parse_logcat_line("2026-12-11 15:44:40.338 12733 12733 I VR#EngineOperationHelper: pauseRecord")
         self.assertEqual((ll.pid, ll.tag, ll.msg), (12733, "VR#EngineOperationHelper", "pauseRecord"))

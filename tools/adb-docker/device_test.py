@@ -502,7 +502,9 @@ def run_on_phone(a, phone, meta, digest, apk):
     elif not a.smoke_only:
         log("S0 failed: skipping the scenarios (the app does not start)")
     summarise(a, out_dir, meta, digest, results)
-    failed = any(r["status"] == "FAIL" for r in results) or rc not in (0, 1)
+    if rc != 0 and len(results) <= 1 and not a.smoke_only:
+        log(f"scenario runner aborted (exit {rc}) before producing results: see its message above")
+    failed = any(r["status"] == "FAIL" for r in results) or rc != 0
     sys.exit(1 if failed else 0)
 
 

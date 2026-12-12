@@ -67,10 +67,13 @@ class Adb:
 
     def calibrate_clock(self) -> timedelta:
         t0 = datetime.now()
-        dev = parse_device_time(self.shell("date", "+%Y-%m-%d %H:%M:%S.%N", timeout=15)[:23])
+        # One quoted shell string: `adb shell` joins argv with spaces, so an unquoted format with a space
+        # reached `date` as two arguments and calibration silently stayed at 0 (phone was ~0.4 s behind).
+        dev = parse_device_time(self.shell("date '+%Y-%m-%d %H:%M:%S.%N'", timeout=15).strip()[:23])
         t1 = datetime.now()
-        if dev:
-            self.offset = dev - (t0 + (t1 - t0) / 2)
+        if not dev:
+            raise RuntimeError("could not read the phone clock for calibration")
+        self.offset = dev - (t0 + (t1 - t0) / 2)
         return self.offset
 
     def now(self) -> datetime:
@@ -194,10 +197,18 @@ class Run:
         return None
 
     def devices(self) -> List[dict]:
-        t0 = self.adb.now()
-        self.hook("devices")
+        """DEVICE lines emitted for this hook call: selected by command id, not by clock comparison."""
+        res = self.hook("devices")
         time.sleep(0.5)
-        return [e for e in P.acceptance_events(list(self.lines)) if e["kind"] == "DEVICE" and e["ts"] >= t0]
+        evs = P.acceptance_events(list(self.lines))
+        if res is None:
+            return []
+        cid = res.get("cid")
+        start = next((i for i, e in enumerate(evs) if e["kind"] == "CMD" and e.get("cid") == cid), None)
+        end = next((i for i, e in enumerate(evs) if e["kind"] == "RESULT" and e.get("cid") == cid), None)
+        if start is None or end is None:
+            return []
+        return [e for e in evs[start + 1:end] if e["kind"] == "DEVICE"]
 
     # ---- evidence
     def evidence(self, profile: S.Profile = S.OURS, year: Optional[int] = None) -> S.Evidence:
