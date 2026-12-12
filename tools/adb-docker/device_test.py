@@ -323,6 +323,40 @@ def tap_text(phone, ui, labels):
     return None
 
 
+def tap_desc(phone, ui, desc):
+    """Tap the UI node whose accessibility label (content-desc) is exactly `desc`."""
+    m = re.search(r'content-desc="' + re.escape(desc) + r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui)
+    if not m:
+        return False
+    x1, y1, x2, y2 = map(int, m.groups())
+    phone.sh("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2), timeout=15)
+    return True
+
+
+def dump_ui(phone):
+    phone.sh("uiautomator", "dump", "/sdcard/device-test-ui.xml", timeout=60)
+    return phone.sh("cat", "/sdcard/device-test-ui.xml", timeout=30)
+
+
+def check_event_log_screen(phone):
+    """Open the Event log screen from the main screen, verify its controls render, close it."""
+    ui = dump_ui(phone)
+    if not tap_text(phone, ui, ("Event log",)):
+        return ("event_log_screen", "FAIL", "no 'Event log' button on the main screen")
+    for _ in range(6):
+        time.sleep(1.0)
+        ui = dump_ui(phone)
+        if 'content-desc="Close event log"' in ui:
+            break
+    found = [d for d in ("Close event log", "Share event log as JSON", "Clear event log")
+             if f'content-desc="{d}"' in ui]
+    rows = len(re.findall(r'content-desc="[^"]*\d\d:\d\d:\d\d', ui))
+    closed = tap_desc(phone, ui, "Close event log")
+    ok = len(found) == 3 and closed
+    return ("event_log_screen", "PASS" if ok else "FAIL",
+            f"opened; controls {found}; ~{rows} timestamped rows visible; closed={closed}")
+
+
 def elf_16kb(apk):
     """(misaligned_libs, total) from the APK: LOAD segment alignment below 16 KB."""
     import struct
@@ -378,6 +412,8 @@ def s0_smoke(phone, out_dir, apk):
     checks.append(("js_rendered", "PASS" if rendered else "FAIL",
                    f"main screen markers {UI_MARKERS} {'found' if rendered else 'NOT found'} in the UI dump "
                    f"after {time.time() - t0:.1f}s"))
+    if rendered:
+        checks.append(check_event_log_screen(phone))
     pid = phone.sh("pidof", PKG, timeout=15).strip()
     checks.append(("process_alive", "PASS" if pid else "FAIL", f"pid {pid or 'none'}"))
     logs = phone.adb("logcat", "-b", "all", "-d", "-v", "threadtime", timeout=120)[1]
