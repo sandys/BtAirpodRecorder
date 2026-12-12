@@ -102,6 +102,7 @@ def live_run(a, name: str):
     adb.shell("input", "keyevent", "KEYCODE_WAKEUP", timeout=15)
     adb.shell("wm", "dismiss-keyguard", timeout=15)  # no-op on secure lock: operator must unlock
     run = D.Run(adb, os.path.join(a.out, name), a.uid, a.package, a.poll_interval)
+    run.auto_detect = not getattr(a, "manual_steps", False)
     return adb, run
 
 
@@ -353,6 +354,8 @@ def build_parser() -> argparse.ArgumentParser:
     l = sub.choices["live"]
     l.add_argument("--scenarios", default="S1,S2,S3,S4,S5,S6,S7,S8,S9")
     l.add_argument("--out", help="results directory (default: tools/adb-docker/logs/acceptance-<ts>)")
+    l.add_argument("--manual-steps", action="store_true",
+                   help="press Enter after each physical step (default: detect it from the phone's Bluetooth log)")
     l.add_argument("--s8-from", default="bt", choices=["bt", "mic"], help="S8: start on BT (switch to mic) or on the mic")
     l.add_argument("--manual-resume", action="store_true",
                    help="S4: legacy flow, the harness calls `resume` repeatedly after reconnect (default: auto-resume)")

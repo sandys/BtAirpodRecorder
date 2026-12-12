@@ -5,6 +5,7 @@ pure helpers (hook_command, parse_device_time). Python 3 stdlib only.
 """
 import gzip
 import os
+import re
 import subprocess
 import threading
 import time
@@ -17,7 +18,19 @@ import scenarios as S
 
 ACTIVITY_CLASS = "com.robustbluetoothheadsetvoicenotes.debug.AcceptanceActivity"
 LIVE_NEEDLES = ("BtRecAcceptance", "g_bt_sco_codec_type", "APM_AudioPolicyManager", "AHAL_Module",
-                "AudioFlinger", "BluetoothAudioRouter", "RecorderCoordinator")
+                "AudioFlinger", "BluetoothAudioRouter", "RecorderCoordinator", "aclStateChangeCallback")
+
+# Physical operator steps detected from the phone's own Bluetooth log (no Enter needed). The event's
+# device timestamp becomes the scenario mark. Steps not listed are preparatory and do not wait.
+ACL_DOWN = r"BluetoothRemoteDevices: aclStateChangeCallback: BR/EDR Disconnected"
+ACL_UP = r"BluetoothRemoteDevices: aclStateChangeCallback: BR/EDR Connected"
+DETECTORS = {
+    "earbuds_into_case": (ACL_DOWN, "earbuds disconnecting (ACL down)"),
+    "earbuds_out_of_case": (ACL_UP, "earbuds reconnecting (ACL up)"),
+    "earbuds_connect_midrec": (ACL_UP, "earbuds connecting (ACL up)"),
+    "earbuds_in_case": (ACL_DOWN, "earbuds disconnecting (ACL down)"),
+}
+DETECT_TIMEOUT_S = 180
 
 
 def hook_command(package: str, cmd: str, cid: str, extras: Optional[dict] = None,
@@ -97,6 +110,9 @@ class Run:
         self._threads: List[threading.Thread] = []
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
+        # When True, prompts with a detector wait for the physical event in the phone's log instead of
+        # Enter, so physical scenarios can be re-run unattended except for the action itself.
+        self.auto_detect = True
         os.makedirs(os.path.join(out_dir, "snap"), exist_ok=True)
 
     # ---- lifecycle
@@ -167,9 +183,41 @@ class Run:
 
     def prompt(self, label: str, message: str, auto: bool = False) -> datetime:
         print(f"\n[{self.adb.now().strftime('%H:%M:%S.%f')[:-3]}] OPERATOR: {message}", flush=True)
-        if not auto:
-            input("    -> press Enter when done ")
+        if auto:
+            return self.mark(label)
+        detector = DETECTORS.get(label)
+        if self.auto_detect:
+            if detector is None:
+                return self.mark(label)  # preparatory step (e.g. "earbuds in your ears"): no wait
+            if label == "earbuds_in_case" and not self.bt_present():
+                print("    -> earbuds already disconnected", flush=True)
+                return self.mark(label)
+            print(f"    -> waiting for: {detector[1]} (up to {DETECT_TIMEOUT_S}s)", flush=True)
+            ts = self.wait_log(detector[0], DETECT_TIMEOUT_S)
+            if ts is None:
+                raise RuntimeError(f"step '{label}' not observed within {DETECT_TIMEOUT_S}s ({detector[1]})")
+            print(f"    -> observed at {ts.strftime('%H:%M:%S.%f')[:-3]}", flush=True)
+            self.marks.append((ts, label))
+            return ts
+        input("    -> press Enter when done ")
         return self.mark(label)
+
+    def bt_present(self) -> bool:
+        """True if the app's router lists a Bluetooth SCO/LE communication device right now."""
+        return any(d.get("list") == "comm" and d.get("dev_kind", "").startswith(("BLUETOOTH_SCO", "BLE_HEADSET"))
+                   for d in self.devices())
+
+    def wait_log(self, pattern: str, timeout_s: float) -> Optional[datetime]:
+        """Device timestamp of the first new log line (any tag) matching `pattern`."""
+        rx = re.compile(pattern)
+        start = len(self.lines)
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            for ll in list(self.lines)[start:]:
+                if rx.search(f"{ll.tag}: {ll.msg}"):
+                    return ll.ts
+            time.sleep(0.2)
+        return None
 
     # ---- hook calls
     def hook(self, cmd: str, extras: Optional[dict] = None, wait_s: float = 25.0) -> Optional[dict]:
