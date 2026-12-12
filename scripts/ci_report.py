@@ -90,6 +90,43 @@ def report_failures(text):
               f"title=Lint::{msg.strip()}")
 
 
+def misaligned_16kb(apk):
+    """Native libs that are not 16 KB page ready: ELF PT_LOAD p_align < 16 KB, or (stored) zip data offset % 16 KB."""
+    import struct
+    bad, total = [], 0
+    with zipfile.ZipFile(apk) as z, open(apk, "rb") as raw:
+        for info in z.infolist():
+            if not (info.filename.startswith("lib/") and info.filename.endswith(".so")):
+                continue
+            data = z.read(info)
+            if data[:4] != b"\x7fELF":
+                continue
+            total += 1
+            is64 = data[4] == 2
+            e = "<" if data[5] == 1 else ">"
+            if is64:
+                phoff = struct.unpack_from(e + "Q", data, 0x20)[0]
+                phentsize, phnum = struct.unpack_from(e + "HH", data, 0x36)
+                aligns = [struct.unpack_from(e + "Q", data, phoff + i * phentsize + 0x30)[0]
+                          for i in range(phnum) if struct.unpack_from(e + "I", data, phoff + i * phentsize)[0] == 1]
+            else:
+                phoff = struct.unpack_from(e + "I", data, 0x1C)[0]
+                phentsize, phnum = struct.unpack_from(e + "HH", data, 0x2A)
+                aligns = [struct.unpack_from(e + "I", data, phoff + i * phentsize + 0x1C)[0]
+                          for i in range(phnum) if struct.unpack_from(e + "I", data, phoff + i * phentsize)[0] == 1]
+            raw.seek(info.header_offset)
+            name_len, extra_len = struct.unpack_from("<HH", raw.read(30), 26)
+            data_off = info.header_offset + 30 + name_len + extra_len
+            reasons = []
+            if aligns and min(aligns) < 0x4000:
+                reasons.append(f"LOAD align 0x{min(aligns):x}")
+            if info.compress_type == zipfile.ZIP_STORED and data_off % 0x4000:
+                reasons.append(f"zip offset {data_off} not 16 KB-aligned")
+            if reasons:
+                bad.append(f"{info.filename} ({'; '.join(reasons)})")
+    return bad, total
+
+
 def apk_check(apk):
     if not os.path.isfile(apk):
         folder = os.path.dirname(apk)
@@ -112,6 +149,11 @@ def apk_check(apk):
     if not bundled:
         error("Debug APK", "JS bundle missing: the APK would need a Metro dev server")
         sys.exit(1)
+    bad, total = misaligned_16kb(apk)
+    if bad:
+        error("16 KB pages", f"{len(bad)}/{total} native libs not 16 KB-ready: {'; '.join(bad)[:1500]}")
+        sys.exit(1)
+    notice("16 KB pages", f"all {total} native libs have 16 KB ELF LOAD alignment and 16 KB-aligned zip offsets")
 
 
 def manifest_check(intermediates):

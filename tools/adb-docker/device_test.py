@@ -129,13 +129,25 @@ def latest_run(a):
     head = git("rev-parse", "HEAD")
     runs = gh("actions/workflows/validate.yml/runs?branch=main&per_page=10")["workflow_runs"]
     for_head = [r for r in runs if r["head_sha"] == head]
-    if a.wait_ci and for_head and for_head[0]["status"] != "completed":
-        log(f"waiting for CI run {for_head[0]['id']} on HEAD {head[:7]}...")
+    if a.wait_ci and not for_head:
+        log(f"waiting for CI to register a run for HEAD {head[:7]} (pushed?)...")
+        for _ in range(18):  # up to ~3 min
+            time.sleep(10)
+            runs = gh("actions/workflows/validate.yml/runs?branch=main&per_page=10")["workflow_runs"]
+            for_head = [r for r in runs if r["head_sha"] == head]
+            if for_head:
+                break
+        if not for_head:
+            die(f"no CI run for HEAD {head[:7]}: push it first, or note that docs-only changes do not trigger CI")
+    if a.wait_ci and for_head[0]["status"] != "completed":
+        log(f"waiting for CI run #{for_head[0]['run_number']} on HEAD {head[:7]}...")
         while True:
             time.sleep(20)
             r = gh(f"actions/runs/{for_head[0]['id']}")
             if r["status"] == "completed":
                 break
+        if r.get("conclusion") != "success":
+            die(f"CI run #{r['run_number']} for HEAD {head[:7]} concluded {r.get('conclusion')}; fix the build first")
     runs = gh("actions/workflows/validate.yml/runs?branch=main&status=success&per_page=1")["workflow_runs"]
     if not runs:
         die("no successful CI run on main yet")
@@ -228,6 +240,14 @@ def install(a, phone, apk, digest):
                                capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             die(f"transfer of {size_mb:.1f} MB did not finish in {timeout}s (USB link stalled; replug)")
+        # exec-in can return before the phone-side `cat` has written everything: wait for the full size.
+        want_size = os.path.getsize(apk)
+        size_deadline = time.time() + 180
+        while time.time() < size_deadline:
+            got_size = phone.sh("stat", "-c", "%s", remote, timeout=30).strip()
+            if got_size == str(want_size):
+                break
+            time.sleep(3)
         got = phone.sh("sha256sum", remote, timeout=60).split()[:1]
         if got != [digest]:
             die(f"transfer corrupted or incomplete (phone sha256 {got}, expected {digest[:16]}): {r.stderr[-200:]}")
@@ -292,22 +312,68 @@ def preflight(a, phone):
 
 
 # ----------------------------------------------------------------------------- 5. S0 smoke
-def s0_smoke(phone, out_dir):
+def tap_text(phone, ui, labels):
+    """Tap the first UI node whose text is one of `labels` (uiautomator dump XML). Returns the label or None."""
+    for label in labels:
+        m = re.search(r'text="' + re.escape(label) + r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui)
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            phone.sh("input", "tap", str((x1 + x2) // 2), str((y1 + y2) // 2), timeout=15)
+            return label
+    return None
+
+
+def elf_16kb(apk):
+    """(misaligned_libs, total) from the APK: LOAD segment alignment below 16 KB."""
+    import struct
+    bad, total = [], 0
+    with zipfile.ZipFile(apk) as z:
+        for info in z.infolist():
+            if not (info.filename.startswith("lib/") and info.filename.endswith(".so")):
+                continue
+            data = z.read(info)
+            if data[:4] != b"\x7fELF" or data[4] != 2:
+                continue
+            total += 1
+            e = "<" if data[5] == 1 else ">"
+            phoff = struct.unpack_from(e + "Q", data, 0x20)[0]
+            phentsize, phnum = struct.unpack_from(e + "HH", data, 0x36)
+            aligns = [struct.unpack_from(e + "Q", data, phoff + i * phentsize + 0x30)[0]
+                      for i in range(phnum)
+                      if struct.unpack_from(e + "I", data, phoff + i * phentsize)[0] == 1]
+            if aligns and min(aligns) < 0x4000:
+                bad.append(info.filename.split("/")[-1])
+    return bad, total
+
+
+def s0_smoke(phone, out_dir, apk):
     checks = []
+    bad, total = elf_16kb(apk)
+    checks.append(("elf_16kb_alignment", "FAIL" if bad else "PASS",
+                   f"{len(bad)}/{total} native libs below 16 KB LOAD alignment: {', '.join(bad)}" if bad
+                   else f"all {total} native libs 16 KB-aligned"))
     phone.sh("am", "force-stop", PKG, timeout=30)
     phone.adb("logcat", "-b", "all", "-c", timeout=30)
     t0 = time.time()
     launch = phone.sh("am", "start", "-W", "-n", ACTIVITY, timeout=60)
-    total = re.search(r"TotalTime: (\d+)", launch)
+    total_ms = re.search(r"TotalTime: (\d+)", launch)
     checks.append(("launched", "PASS" if "Status: ok" in launch else "FAIL",
-                   f"am start: {('TotalTime ' + total.group(1) + ' ms') if total else launch.strip()[-200:]}"))
+                   f"am start: {('TotalTime ' + total_ms.group(1) + ' ms') if total_ms else launch.strip()[-200:]}"))
     ui = ""
-    for _ in range(10):  # the JS bundle needs a moment to render
+    dismissed = None
+    for _ in range(12):  # the JS bundle needs a moment to render
         time.sleep(1.5)
         phone.sh("uiautomator", "dump", "/sdcard/device-test-ui.xml", timeout=60)
         ui = phone.sh("cat", "/sdcard/device-test-ui.xml", timeout=30)
+        if "16 KB-compatible" in ui or "Android app compatibility" in ui:
+            # Debuggable-app compatibility dialog (see elf_16kb_alignment). Suppress it for this
+            # package so it cannot cover the app during the scenarios.
+            dismissed = tap_text(phone, ui, ("Don't show again", "OK")) or dismissed
+            continue
         if all(m in ui.lower() for m in UI_MARKERS):
             break
+    if dismissed:
+        checks.append(("compat_dialog", "WARN", f"Android 16 KB compatibility dialog shown; tapped '{dismissed}'"))
     rendered = all(m in ui.lower() for m in UI_MARKERS)
     checks.append(("js_rendered", "PASS" if rendered else "FAIL",
                    f"main screen markers {UI_MARKERS} {'found' if rendered else 'NOT found'} in the UI dump "
@@ -325,7 +391,8 @@ def s0_smoke(phone, out_dir):
         fh.write(mask(logs))
     with open(os.path.join(out_dir, "S0-ui.xml"), "w") as fh:
         fh.write(ui)
-    status = "FAIL" if any(c[1] == "FAIL" for c in checks) else "PASS"
+    status = ("FAIL" if any(c[1] == "FAIL" for c in checks)
+              else "WARN" if any(c[1] == "WARN" for c in checks) else "PASS")
     return {"scenario": "S0", "title": "Cold launch, standalone JS", "status": status,
             "checks": [{"name": n, "status": s, "detail": d} for n, s, d in checks]}
 
@@ -371,7 +438,7 @@ def summarise(a, out_dir, meta, digest, results):
     for r in results:
         print(f"  {r['scenario']:<4} {r['status']:<13} {r.get('title', '')}")
         for c in r.get("checks", []):
-            if c.get("status") in ("FAIL", "INCONCLUSIVE"):
+            if c.get("status") in ("FAIL", "INCONCLUSIVE", "WARN"):
                 print(f"         - {c['status']}: {c['name']}: {str(c.get('detail', ''))[:160]}")
     if prev:
         reg = [s for s, st in statuses.items() if st == "FAIL" and prev.get("scenarios", {}).get(s) == "PASS"]
@@ -414,22 +481,22 @@ def main():
         die("--skip-install but the app is not installed")
     old_stay_on = keep_screen_on(phone)
     try:
-        run_on_phone(a, phone, meta, digest)
+        run_on_phone(a, phone, meta, digest, apk)
     finally:
         restore_screen(phone, old_stay_on)
         log(f"restored {STAY_ON_KEY}={old_stay_on}")
 
 
-def run_on_phone(a, phone, meta, digest):
+def run_on_phone(a, phone, meta, digest, apk):
     preflight(a, phone)
     out_dir = os.path.join(LOGS, f"device-test-{time.strftime('%Y%m%d-%H%M%S')}")
-    s0 = s0_smoke(phone, out_dir)
+    s0 = s0_smoke(phone, out_dir, apk)
     with open(os.path.join(out_dir, "S0.json"), "w") as fh:
         json.dump(s0, fh, indent=2)
     log(f"S0 {s0['status']}: " + "; ".join(f"{c['name']}={c['status']}" for c in s0["checks"]))
     results = [s0]
     rc = 0
-    if not a.smoke_only and s0["status"] == "PASS":
+    if not a.smoke_only and s0["status"] != "FAIL":
         rc, more = run_scenarios(a, out_dir)
         results += [r for r in more if r["scenario"] != "S0"]
     elif not a.smoke_only:
