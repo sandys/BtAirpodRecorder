@@ -42,7 +42,7 @@ REPO = "sandys/BtAirpodRecorder"
 API = f"https://api.github.com/repos/{REPO}"
 PKG = "com.robustbluetoothheadsetvoicenotes"
 ACTIVITY = f"{PKG}/.MainActivity"
-UI_MARKERS = ("controls", "engine")  # section titles rendered by App.tsx
+UI_MARKERS = ("audio input:",)  # the pinned, always-visible device selector card (App.tsx)
 ALL_SCENARIOS = "S1,S2,S3,S4,S5,S6,S7,S8,S9"
 
 
@@ -390,7 +390,7 @@ def s0_smoke(phone, out_dir, apk):
     with open(os.path.join(out_dir, "S0-logcat.txt"), "w") as fh:
         fh.write(mask(logs))
     with open(os.path.join(out_dir, "S0-ui.xml"), "w") as fh:
-        fh.write(ui)
+        fh.write(mask(ui))
     status = ("FAIL" if any(c[1] == "FAIL" for c in checks)
               else "WARN" if any(c[1] == "WARN" for c in checks) else "PASS")
     return {"scenario": "S0", "title": "Cold launch, standalone JS", "status": status,
