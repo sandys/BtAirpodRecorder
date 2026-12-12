@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Re-runnable on-device test run for the app (WSL2 + adb in Docker + usbipd-win).
+
+One command, safe to repeat while developing:
+  1. attach the phone to WSL and make sure adb-in-Docker sees it (authorised);
+  2. resolve the APK: --apk <file>, --run-id <GitHub run>, or (default) the latest
+     successful `Build and validate` run on main; downloads are cached by commit;
+  3. install it (skipped if that exact APK is already installed; --force-install);
+  4. preflight: wake the screen and wait for you to unlock it;
+  5. S0 smoke: launch the app cold, prove it is alive, did not crash, and that the
+     embedded JS rendered the main screen (no Metro needed);
+  6. run the acceptance scenarios (tools/adb-docker/acceptance, S1..S9; physical
+     steps are prompted);
+  7. write a run summary and append it to logs/device-test-history.jsonl, then print
+     regressions vs the previous run. Exit code 1 if anything FAILED.
+
+Examples:
+  tools/adb-docker/device-test.sh                       # latest CI APK, all scenarios
+  tools/adb-docker/device-test.sh --scenarios S1,S2     # quick BT recording check
+  tools/adb-docker/device-test.sh --smoke-only          # install + launch check only
+  tools/adb-docker/device-test.sh --apk path/app-debug.apk -- --engine AUDIO_RECORD
+Arguments after `--` are passed to acceptance/run_acceptance.py live.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+LOGS = os.path.join(HERE, "logs")
+CACHE = os.path.join(LOGS, "apk-cache")
+STATE_FILE = os.path.join(LOGS, "device-state.json")
+HISTORY = os.path.join(LOGS, "device-test-history.jsonl")
+REPO = "sandys/BtAirpodRecorder"
+API = f"https://api.github.com/repos/{REPO}"
+PKG = "com.robustbluetoothheadsetvoicenotes"
+ACTIVITY = f"{PKG}/.MainActivity"
+UI_MARKERS = ("controls", "engine")  # section titles rendered by App.tsx
+ALL_SCENARIOS = "S1,S2,S3,S4,S5,S6,S7,S8,S9"
+
+
+def log(msg):
+    print(f"[device-test] {msg}", flush=True)
+
+
+def die(msg, code=2):
+    print(f"[device-test] ERROR: {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+class Phone:
+    def __init__(self, serial, container):
+        self.serial, self.container = serial, container
+
+    def adb(self, *args, timeout=60):
+        r = subprocess.run(["docker", "exec", self.container, "adb", "-s", self.serial, *args],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr)
+
+    def sh(self, *args, timeout=60):
+        return self.adb("shell", *args, timeout=timeout)[1]
+
+    def state(self):
+        r = subprocess.run(["docker", "exec", self.container, "adb", "devices"],
+                           capture_output=True, text=True, timeout=30)
+        m = re.search(rf"^{re.escape(self.serial)}\s+(\S+)", r.stdout, re.M)
+        return m.group(1) if m else None
+
+
+# ----------------------------------------------------------------------------- 1. attach
+def container_running(name):
+    r = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", name], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "true", r.returncode == 0
+
+
+def ensure_phone(a):
+    phone = Phone(a.serial, a.container)
+    running, exists = container_running(a.container)
+    if not exists:
+        log("adb container missing; running setup.sh (builds the image, verifies logcat)")
+        if subprocess.run([os.path.join(HERE, "setup.sh"), "--yes"]).returncode != 0:
+            die("setup.sh failed")
+    elif not running:
+        subprocess.run(["docker", "start", a.container], capture_output=True)
+    if phone.state() != "device":
+        r = subprocess.run([sys.executable, os.path.join(HERE, "usbipd.py"), "--yes"])
+        if r.returncode != 0:
+            die("could not attach the phone to WSL (see usbipd.py output)")
+    deadline = time.time() + 120
+    warned = False
+    while time.time() < deadline:
+        st = phone.state()
+        if st == "device":
+            log(f"phone {a.serial} connected and authorised")
+            return phone
+        if st == "unauthorized" and not warned:
+            log("phone is UNAUTHORIZED: unlock it and tap Allow on 'Allow USB debugging?'")
+            warned = True
+        time.sleep(3)
+    die(f"phone {a.serial} not ready (state={phone.state()})")
+
+
+# ----------------------------------------------------------------------------- 2. APK
+def gh(path):
+    req = urllib.request.Request(f"{API}/{path}", headers={"User-Agent": "device-test",
+                                                           "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def git(*args):
+    r = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def latest_run(a):
+    if a.run_id:
+        r = gh(f"actions/runs/{a.run_id}")
+        if r.get("conclusion") != "success":
+            die(f"run {a.run_id} is {r.get('status')}/{r.get('conclusion')}, not a successful build")
+        return r
+    head = git("rev-parse", "HEAD")
+    runs = gh("actions/workflows/validate.yml/runs?branch=main&per_page=10")["workflow_runs"]
+    for_head = [r for r in runs if r["head_sha"] == head]
+    if a.wait_ci and for_head and for_head[0]["status"] != "completed":
+        log(f"waiting for CI run {for_head[0]['id']} on HEAD {head[:7]}...")
+        while True:
+            time.sleep(20)
+            r = gh(f"actions/runs/{for_head[0]['id']}")
+            if r["status"] == "completed":
+                break
+    runs = gh("actions/workflows/validate.yml/runs?branch=main&status=success&per_page=1")["workflow_runs"]
+    if not runs:
+        die("no successful CI run on main yet")
+    run = runs[0]
+    if head and run["head_sha"] != head:
+        behind = git("rev-list", "--count", f"{run['head_sha']}..HEAD") or "?"
+        log(f"WARNING: newest green CI build is {run['head_sha'][:7]}; local HEAD {head[:7]} is {behind} "
+            "commit(s) ahead (push and use --wait-ci, or pass --apk for a local build)")
+    return run
+
+
+def resolve_apk(a):
+    if a.apk:
+        if not os.path.isfile(a.apk):
+            die(f"--apk {a.apk} not found")
+        return os.path.abspath(a.apk), {"source": "local", "path": os.path.abspath(a.apk)}
+    run = latest_run(a)
+    sha = run["head_sha"]
+    path = os.path.join(CACHE, f"{sha}.apk")
+    meta = {"source": "ci", "run_id": run["id"], "run_number": run["run_number"], "sha": sha}
+    if not os.path.isfile(path):
+        os.makedirs(CACHE, exist_ok=True)
+        url = f"https://nightly.link/{REPO}/actions/runs/{run['id']}/app-debug-apk.zip"
+        log(f"downloading APK of CI run #{run['run_number']} ({sha[:7]})")
+        zpath = path + ".zip"
+        urllib.request.urlretrieve(url, zpath)
+        try:
+            with zipfile.ZipFile(zpath) as z:
+                with z.open("app-debug.apk") as src, open(path, "wb") as dst:
+                    dst.write(src.read())
+        except (zipfile.BadZipFile, KeyError) as e:
+            die(f"artifact download for run {run['id']} is not a valid APK zip ({e}); artifacts expire after 14 days")
+        finally:
+            os.remove(zpath)
+    else:
+        log(f"using cached APK for {sha[:7]} (CI run #{run['run_number']})")
+    return path, meta
+
+
+def check_apk(path):
+    with zipfile.ZipFile(path) as z:
+        names = set(z.namelist())
+    if "assets/index.android.bundle" not in names:
+        die(f"{path} has no embedded JS bundle; it would need a Metro server")
+    abis = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2})
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    return digest, abis
+
+
+# ----------------------------------------------------------------------------- 3. install
+def load_state():
+    try:
+        with open(STATE_FILE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    os.makedirs(LOGS, exist_ok=True)
+    with open(STATE_FILE, "w") as fh:
+        json.dump(st, fh, indent=2)
+
+
+def installed(phone):
+    return f"package:{PKG}" in phone.sh("pm", "list", "packages", PKG, timeout=30)
+
+
+def install(a, phone, apk, digest):
+    st = load_state()
+    if not a.force_install and st.get("installed_apk_sha256") == digest and installed(phone):
+        log("this exact APK is already installed; skipping install (--force-install to reinstall)")
+        return
+    remote = "/data/local/tmp/device-test.apk"
+    size_mb = os.path.getsize(apk) / 1e6
+    remote_sum = phone.sh("sha256sum", remote, timeout=60).split()[:1]
+    if remote_sum == [digest]:
+        log("APK already on the phone (same sha256); skipping transfer")
+    else:
+        subprocess.run(["docker", "cp", apk, f"{a.container}:/tmp/app-debug.apk"], check=True, capture_output=True)
+        # `adb push` (sync protocol) stalls indefinitely after ~1 MB over usbip on this setup;
+        # streaming with exec-in stalls ~60 s once and then completes (measured 68 s for 41 MB).
+        timeout = max(300, int(size_mb * 8))
+        log(f"streaming {size_mb:.1f} MB to the phone via exec-in (expect a ~60 s pause near 1 MB)...")
+        t0 = time.time()
+        try:
+            r = subprocess.run(["docker", "exec", a.container, "sh", "-c",
+                                f"adb -s {a.serial} exec-in 'cat > {remote}' < /tmp/app-debug.apk"],
+                               capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            die(f"transfer of {size_mb:.1f} MB did not finish in {timeout}s (USB link stalled; replug)")
+        got = phone.sh("sha256sum", remote, timeout=60).split()[:1]
+        if got != [digest]:
+            die(f"transfer corrupted or incomplete (phone sha256 {got}, expected {digest[:16]}): {r.stderr[-200:]}")
+        log(f"transferred and verified in {time.time() - t0:.0f}s")
+    out = phone.sh("pm", "install", "-r", "-t", remote, timeout=300)
+    if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in out:
+        if not a.allow_uninstall:
+            die("the installed app is signed with a different key (e.g. a local build or a regenerated CI key). "
+                "Rerun with --allow-uninstall (deletes the app's local recordings on the phone).")
+        log("signature changed: uninstalling the old build (its app-private recordings are deleted)")
+        phone.adb("uninstall", PKG, timeout=120)
+        out = phone.sh("pm", "install", "-t", remote, timeout=300)
+    if "Success" not in out:
+        die(f"install failed: {out.strip()[-400:]} (if the phone shows a prompt, e.g. Auto Blocker, allow it)")
+    st["installed_apk_sha256"] = digest
+    st["installed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    save_state(st)
+    log("installed")
+
+
+# ----------------------------------------------------------------------------- 4. preflight
+def unlocked(phone):
+    awake = "mWakefulness=Awake" in phone.sh("dumpsys", "power", timeout=30)
+    keyguard = "isKeyguardShowing=true" in phone.sh("dumpsys", "window", timeout=30)
+    return awake and not keyguard
+
+
+STAY_ON_KEY = "stay_on_while_plugged_in"
+
+
+def keep_screen_on(phone):
+    """Keep the screen on while plugged in for the run (prevents the charging screensaver); returns the old value."""
+    old = phone.sh("settings", "get", "global", STAY_ON_KEY, timeout=15).strip()
+    phone.sh("settings", "put", "global", STAY_ON_KEY, "7", timeout=15)  # AC|USB|wireless
+    return old if re.fullmatch(r"\d+", old) else "0"
+
+
+def restore_screen(phone, old):
+    phone.sh("settings", "put", "global", STAY_ON_KEY, old, timeout=15)
+
+
+def preflight(a, phone):
+    for perm in ("RECORD_AUDIO", "BLUETOOTH_CONNECT", "POST_NOTIFICATIONS"):
+        phone.sh("pm", "grant", PKG, f"android.permission.{perm}", timeout=15)
+    phone.sh("input", "keyevent", "KEYCODE_WAKEUP", timeout=15)
+    phone.sh("wm", "dismiss-keyguard", timeout=15)
+    if unlocked(phone):
+        return
+    deadline = time.time() + a.unlock_timeout
+    next_msg = 0.0
+    while time.time() < deadline:
+        if time.time() >= next_msg:
+            left = int(deadline - time.time())
+            log(f">>> UNLOCK THE PHONE now (waiting up to {left}s; screen stays on during the run) <<<")
+            next_msg = time.time() + 30
+        time.sleep(2)
+        phone.sh("input", "keyevent", "KEYCODE_WAKEUP", timeout=15)
+        if unlocked(phone):
+            log("phone unlocked")
+            return
+    die("phone still locked or screen off")
+
+
+# ----------------------------------------------------------------------------- 5. S0 smoke
+def s0_smoke(phone, out_dir):
+    checks = []
+    phone.sh("am", "force-stop", PKG, timeout=30)
+    phone.adb("logcat", "-b", "all", "-c", timeout=30)
+    t0 = time.time()
+    launch = phone.sh("am", "start", "-W", "-n", ACTIVITY, timeout=60)
+    total = re.search(r"TotalTime: (\d+)", launch)
+    checks.append(("launched", "PASS" if "Status: ok" in launch else "FAIL",
+                   f"am start: {('TotalTime ' + total.group(1) + ' ms') if total else launch.strip()[-200:]}"))
+    ui = ""
+    for _ in range(10):  # the JS bundle needs a moment to render
+        time.sleep(1.5)
+        phone.sh("uiautomator", "dump", "/sdcard/device-test-ui.xml", timeout=60)
+        ui = phone.sh("cat", "/sdcard/device-test-ui.xml", timeout=30)
+        if all(m in ui.lower() for m in UI_MARKERS):
+            break
+    rendered = all(m in ui.lower() for m in UI_MARKERS)
+    checks.append(("js_rendered", "PASS" if rendered else "FAIL",
+                   f"main screen markers {UI_MARKERS} {'found' if rendered else 'NOT found'} in the UI dump "
+                   f"after {time.time() - t0:.1f}s"))
+    pid = phone.sh("pidof", PKG, timeout=15).strip()
+    checks.append(("process_alive", "PASS" if pid else "FAIL", f"pid {pid or 'none'}"))
+    logs = phone.adb("logcat", "-b", "all", "-d", "-v", "threadtime", timeout=120)[1]
+    crash = [l for l in logs.splitlines() if f"Process: {PKG}," in l]  # AndroidRuntime line after FATAL EXCEPTION
+    js_err = [l for l in logs.splitlines() if "Unable to load script" in l or
+              ("ReactNativeJS" in l and " E " in l)]
+    checks.append(("no_crash", "PASS" if not crash else "FAIL", "; ".join(crash[:3]) or "no FATAL EXCEPTION"))
+    checks.append(("no_js_errors", "PASS" if not js_err else "FAIL", "; ".join(js_err[:3]) or "none"))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "S0-logcat.txt"), "w") as fh:
+        fh.write(mask(logs))
+    with open(os.path.join(out_dir, "S0-ui.xml"), "w") as fh:
+        fh.write(ui)
+    status = "FAIL" if any(c[1] == "FAIL" for c in checks) else "PASS"
+    return {"scenario": "S0", "title": "Cold launch, standalone JS", "status": status,
+            "checks": [{"name": n, "status": s, "detail": d} for n, s, d in checks]}
+
+
+def mask(text):
+    return re.sub(r"\b([0-9A-Fa-f]{2}:){5}([0-9A-Fa-f]{2})\b", lambda m: "XX:XX:XX:XX:" + m.group(0)[-5:], text)
+
+
+# ----------------------------------------------------------------------------- 6/7. run + history
+def run_scenarios(a, out_dir):
+    cmd = [sys.executable, os.path.join(HERE, "acceptance", "run_acceptance.py"), "live",
+           "--scenarios", a.scenarios, "--serial", a.serial, "--container", a.container,
+           "--out", out_dir, *a.passthrough]
+    log("running: " + " ".join(cmd[1:]))
+    rc = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1")).returncode
+    results = []
+    for name in sorted(os.listdir(out_dir)) if os.path.isdir(out_dir) else []:
+        if re.match(r"S\d.*\.json$", name):
+            with open(os.path.join(out_dir, name)) as fh:
+                try:
+                    results.append(json.load(fh))
+                except ValueError:
+                    pass
+    return rc, results
+
+
+def summarise(a, out_dir, meta, digest, results):
+    statuses = {r["scenario"]: r["status"] for r in results}
+    entry = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "apk": meta, "apk_sha256": digest[:16],
+             "local_head": git("rev-parse", "--short", "HEAD"), "scenarios": statuses, "out": out_dir}
+    prev = None
+    if os.path.isfile(HISTORY):
+        with open(HISTORY) as fh:
+            lines = [l for l in fh if l.strip()]
+        prev = json.loads(lines[-1]) if lines else None
+    with open(HISTORY, "a") as fh:
+        fh.write(json.dumps(entry) + "\n")
+    with open(os.path.join(out_dir, "device-test-summary.json"), "w") as fh:
+        json.dump(entry, fh, indent=2)
+    print("\n================ device test summary ================")
+    print(f"APK: {meta.get('source')} {meta.get('sha', meta.get('path', ''))[:12]} "
+          f"(CI run #{meta.get('run_number', '-')}); local HEAD {entry['local_head']}")
+    for r in results:
+        print(f"  {r['scenario']:<4} {r['status']:<13} {r.get('title', '')}")
+        for c in r.get("checks", []):
+            if c.get("status") in ("FAIL", "INCONCLUSIVE"):
+                print(f"         - {c['status']}: {c['name']}: {str(c.get('detail', ''))[:160]}")
+    if prev:
+        reg = [s for s, st in statuses.items() if st == "FAIL" and prev.get("scenarios", {}).get(s) == "PASS"]
+        fixed = [s for s, st in statuses.items() if st == "PASS" and prev.get("scenarios", {}).get(s) == "FAIL"]
+        print(f"vs previous run ({prev['ts']}, APK {str(prev.get('apk', {}).get('sha', '-'))[:7]}): "
+              f"regressions {reg or 'none'}; fixed {fixed or 'none'}")
+    print(f"results: {out_dir}\nhistory: {HISTORY}")
+
+
+def main():
+    argv = sys.argv[1:]
+    passthrough = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, passthrough = argv[:i], argv[i + 1:]
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--apk", help="install this APK instead of downloading from CI")
+    src.add_argument("--run-id", type=int, help="use the APK of this GitHub Actions run")
+    p.add_argument("--wait-ci", action="store_true", help="if CI for local HEAD is running, wait for it")
+    p.add_argument("--scenarios", default=ALL_SCENARIOS, help=f"default {ALL_SCENARIOS}")
+    p.add_argument("--smoke-only", action="store_true", help="install + S0 launch check only")
+    p.add_argument("--skip-install", action="store_true")
+    p.add_argument("--force-install", action="store_true")
+    p.add_argument("--allow-uninstall", action="store_true",
+                   help="if the signing key changed, uninstall first (deletes the app's recordings)")
+    p.add_argument("--unlock-timeout", type=int, default=300)
+    p.add_argument("--serial", default="RZCY30KJ5HR")
+    p.add_argument("--container", default="adb-usb")
+    a = p.parse_args(argv)
+    a.passthrough = passthrough
+
+    phone = ensure_phone(a)
+    apk, meta = resolve_apk(a)
+    digest, abis = check_apk(apk)
+    log(f"APK {os.path.basename(apk)} sha256 {digest[:16]} ABIs {abis}")
+    if not a.skip_install:
+        install(a, phone, apk, digest)
+    elif not installed(phone):
+        die("--skip-install but the app is not installed")
+    old_stay_on = keep_screen_on(phone)
+    try:
+        run_on_phone(a, phone, meta, digest)
+    finally:
+        restore_screen(phone, old_stay_on)
+        log(f"restored {STAY_ON_KEY}={old_stay_on}")
+
+
+def run_on_phone(a, phone, meta, digest):
+    preflight(a, phone)
+    out_dir = os.path.join(LOGS, f"device-test-{time.strftime('%Y%m%d-%H%M%S')}")
+    s0 = s0_smoke(phone, out_dir)
+    with open(os.path.join(out_dir, "S0.json"), "w") as fh:
+        json.dump(s0, fh, indent=2)
+    log(f"S0 {s0['status']}: " + "; ".join(f"{c['name']}={c['status']}" for c in s0["checks"]))
+    results = [s0]
+    rc = 0
+    if not a.smoke_only and s0["status"] == "PASS":
+        rc, more = run_scenarios(a, out_dir)
+        results += [r for r in more if r["scenario"] != "S0"]
+    elif not a.smoke_only:
+        log("S0 failed: skipping the scenarios (the app does not start)")
+    summarise(a, out_dir, meta, digest, results)
+    failed = any(r["status"] == "FAIL" for r in results) or rc not in (0, 1)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -314,7 +314,7 @@ LIVE = {"S1": live_s1_s2, "S2": live_s1_s2, "S3": live_s3_s4, "S4": live_s3_s4, 
 
 
 def cmd_live(a) -> int:
-    a.out = new_out_dir("acceptance")
+    a.out = getattr(a, "out", None) or new_out_dir("acceptance")
     os.makedirs(a.out, exist_ok=True)
     wanted = [s.strip().upper() for s in a.scenarios.split(",")]
     fns = []
@@ -352,6 +352,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(fn=cmd_replay)
     l = sub.choices["live"]
     l.add_argument("--scenarios", default="S1,S2,S3,S4,S5,S6,S7,S8,S9")
+    l.add_argument("--out", help="results directory (default: tools/adb-docker/logs/acceptance-<ts>)")
     l.add_argument("--s8-from", default="bt", choices=["bt", "mic"], help="S8: start on BT (switch to mic) or on the mic")
     l.add_argument("--manual-resume", action="store_true",
                    help="S4: legacy flow, the harness calls `resume` repeatedly after reconnect (default: auto-resume)")

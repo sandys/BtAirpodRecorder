@@ -1,6 +1,10 @@
 # Owed items (update every turn)
 
-## Session: "continue on ur work" (user said ignore the old-commit purge; repo is fine)
+## On-device testing (re-runnable): tools/adb-docker/device-test.sh
+- Pipeline: attach (usbipd.py; now checks VID:PID enumeration, retries) -> latest green CI APK (cached by sha) -> exec-in transfer + sha256 verify (adb push stalls after ~1 MB over usbip) -> pm install -> stay-awake on, wait for unlock -> S0 cold-launch smoke (UI dump markers, pid, crash, JS errors) -> S1..S9 via run_acceptance --out -> summary + logs/device-test-history.jsonl with regressions vs the previous run.
+- FIRST RUN FOUND A LAUNCH CRASH present in EVERY CI APK so far: UnsatisfiedLinkError libreact_featureflagsjni.so (RN 0.76 merged SOs; MainApplication used SoLoader.init(this,false)). Fixed with OpenSourceMergedSoMapping. CORRECTION owed to the user: earlier "the app is built" claims were build-only; it never launched.
+- Owed: CI never launches the app -> recommend an emulator launch smoke in CI (GitHub ubuntu runners support KVM) -> ASK USER.
+ (user said ignore the old-commit purge; repo is fine)
 Adopted defaults (my recommendations; user may override): D1 mid-recording switch = pause -> route -> verify both layers -> resume same file; D1b auto-resume only for the SAME device, never onto a fallback, never after a user pause; D5 comm-route loss on a selected session = PauseNow; D2 device-list reappear < 1000 ms is not a new connection. D4 RESOLVED: CI now compiles Kotlin and runs JVM tests.
 Phone: NOT connected to the PC (usbipd shows it persisted, not present) -> on-device acceptance run WAITS for the user to plug in.
 
