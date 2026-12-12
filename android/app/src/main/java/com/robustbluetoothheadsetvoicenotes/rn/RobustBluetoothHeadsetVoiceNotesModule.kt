@@ -5,6 +5,9 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import com.robustbluetoothheadsetvoicenotes.router.AudioDeviceRegistry
 import com.robustbluetoothheadsetvoicenotes.recorder.diagnostics.DiagnosticsProvider
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RecorderEvent
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RecorderEventHub
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RecorderEvents
 import com.robustbluetoothheadsetvoicenotes.recorder.model.CaptureAudioMode
 import com.robustbluetoothheadsetvoicenotes.recorder.model.CaptureAudioSource
 import com.robustbluetoothheadsetvoicenotes.recorder.model.RecorderConfig
@@ -43,6 +46,10 @@ class RobustBluetoothHeadsetVoiceNotesModule(
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var player: MediaPlayer? = null
+    private val eventHub = RecorderEventHub.get(reactContext)
+    private val eventListener: (RecorderEvent) -> Unit = { event ->
+        emit(EVENT_LOGGED, RnMappers.eventToMap(event))
+    }
     private val devicesListener = AudioDeviceRegistry.Listener { snapshot ->
         emit(
             "RobustBluetoothHeadsetVoiceNotes:devicesChanged",
@@ -52,6 +59,7 @@ class RobustBluetoothHeadsetVoiceNotesModule(
 
     init {
         coordinator.addListener(stateListener)
+        eventHub.log.addListener(eventListener)
         registry.register(devicesListener)
     }
 
@@ -90,6 +98,21 @@ class RobustBluetoothHeadsetVoiceNotesModule(
             .onFailure { promise.reject("DIAGNOSTICS_FAILED", it) }
     }
 
+    /** Newest-first recorder event log (decision 29). Runs on the native-modules thread, never main. */
+    @ReactMethod fun getEventLog(limit: Int, promise: Promise) {
+        runCatching {
+            eventHub.awaitLoaded(HISTORY_WAIT_MS)
+            RnMappers.eventsToArray(eventHub.log.latest(limit))
+        }.onSuccess(promise::resolve)
+            .onFailure { promise.reject("EVENT_LOG_FAILED", it) }
+    }
+
+    @ReactMethod fun clearEventLog(promise: Promise) {
+        runCatching { eventHub.clear() }
+            .onSuccess { promise.resolve(null) }
+            .onFailure { promise.reject("EVENT_LOG_FAILED", it) }
+    }
+
     @ReactMethod fun listInputDevices(promise: Promise) = resolveDevices(promise) {
         registry.inputDevices()
     }
@@ -125,6 +148,12 @@ class RobustBluetoothHeadsetVoiceNotesModule(
         if (canStartForeground) {
             runCatching { RecorderForegroundService.start(reactContext) }
                 .onFailure {
+                    coordinator.events.error(
+                        "FOREGROUND_SERVICE_FAILED",
+                        it.message ?: it.javaClass.simpleName,
+                        RecorderEvents.EventContext(),
+                        endsSession = true,
+                    )
                     promise.reject("FOREGROUND_SERVICE_FAILED", it)
                     return
                 }
@@ -142,6 +171,12 @@ class RobustBluetoothHeadsetVoiceNotesModule(
                 throw e
             } catch (t: Throwable) {
                 runCatching { RecorderForegroundService.stop(reactContext) }
+                coordinator.events.error(
+                    "START_FAILED",
+                    t.message ?: t.javaClass.simpleName,
+                    RecorderEvents.EventContext(),
+                    endsSession = true,
+                )
                 promise.reject("START_FAILED", t)
             }
         }
@@ -173,8 +208,10 @@ class RobustBluetoothHeadsetVoiceNotesModule(
     }
 
     /** D1: re-route a live session to [stableId] (null = phone mic); see RecorderRoutePolicy. */
-    @ReactMethod fun switchInput(stableId: String?, promise: Promise) =
-        launchState(promise, "SWITCH_FAILED") { coordinator.switchInput(stableId) }
+    @ReactMethod fun switchInput(stableId: String?, origin: String?, promise: Promise) =
+        launchState(promise, "SWITCH_FAILED") {
+            coordinator.switchInput(stableId, origin ?: RecorderCoordinator.ORIGIN_UNKNOWN)
+        }
 
     @ReactMethod fun stopRecording(promise: Promise) {
         scope.launch {
@@ -276,11 +313,16 @@ class RobustBluetoothHeadsetVoiceNotesModule(
 
     override fun invalidate() {
         coordinator.removeListener(stateListener)
+        eventHub.log.removeListener(eventListener)
         registry.close() // drops our listener and unregisters the platform callback
         stopPlayer()
         scope.cancel()
         super.invalidate()
     }
 
-    companion object { const val NAME = "RobustBluetoothHeadsetVoiceNotes" }
+    companion object {
+        const val NAME = "RobustBluetoothHeadsetVoiceNotes"
+        const val EVENT_LOGGED = "RobustBluetoothHeadsetVoiceNotes:eventLogged"
+        private const val HISTORY_WAIT_MS = 1_500L
+    }
 }

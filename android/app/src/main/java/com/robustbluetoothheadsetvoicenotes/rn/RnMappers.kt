@@ -1,12 +1,14 @@
 package com.robustbluetoothheadsetvoicenotes.rn
 
 import com.robustbluetoothheadsetvoicenotes.recorder.diagnostics.DiagnosticsProvider
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RecorderEvent
 import com.robustbluetoothheadsetvoicenotes.recorder.model.AudioDeviceIdentity
 import com.robustbluetoothheadsetvoicenotes.recorder.model.RecorderState
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableArray
 import com.facebook.react.bridge.WritableMap
+import java.util.Locale
 
 /** Pure mapping between domain models and React Native bridge values. */
 object RnMappers {
@@ -48,6 +50,32 @@ object RnMappers {
         putString("errorCode", s.errorCode)
         putString("errorMessage", s.errorMessage)
     }
+
+    fun eventToMap(e: RecorderEvent): WritableMap = Arguments.createMap().apply {
+        putString("id", e.id)
+        putDouble("timeMs", e.timeMs.toDouble())
+        putDouble("uptimeMs", e.uptimeMs.toDouble())
+        putString("type", e.type.name)
+        putString("severity", e.severity.name.lowercase(Locale.ROOT))
+        putString("reason", e.reason)
+        putString("message", e.message)
+        putString("sessionId", e.sessionId)
+        putString("phaseBefore", e.phaseBefore)
+        putString("phaseAfter", e.phaseAfter)
+        putString("requestedStableId", e.requestedStableId)
+        putString("requestedName", e.requestedName)
+        putString("communicationStableId", e.communicationStableId)
+        putString("recorderRoutedStableId", e.recorderRoutedStableId)
+        putString("deviceStableId", e.deviceStableId)
+        putString("deviceName", e.deviceName)
+        putString("deviceKind", e.deviceKind)
+        putMap("extra", Arguments.createMap().apply {
+            e.extra.forEach { (key, value) -> putString(key, value) }
+        })
+    }
+
+    fun eventsToArray(events: List<RecorderEvent>): WritableArray =
+        Arguments.createArray().apply { events.forEach { pushMap(eventToMap(it)) } }
 
     fun diagnosticsToMap(d: DiagnosticsProvider.Diagnostics): WritableMap =
         Arguments.createMap().apply {

@@ -291,6 +291,37 @@ describe('logs & diagnostic export', () => {
     const parsed = JSON.parse(json);
     expect(parsed.selectedStableId).toBe('BLUETOOTH_SCO:AA:BB');
     expect(parsed.selectionOrigin).toBe('user');
+    expect(parsed.eventLog).toEqual([]);
+  });
+
+  it('includes at most the last 200 native events, newest first, with formatted text', () => {
+    const events = Array.from({length: 250}, (_, i) => ({
+      id: `e${i}`,
+      timeMs: 1_700_000_000_000 - i,
+      uptimeMs: 1000 - i,
+      type: 'PAUSE' as const,
+      severity: 'info' as const,
+      reason: 'USER_PAUSE',
+      message: 'Paused by user',
+      sessionId: null,
+      phaseBefore: null,
+      phaseAfter: null,
+      requestedStableId: null,
+      requestedName: null,
+      communicationStableId: null,
+      recorderRoutedStableId: null,
+      deviceStableId: null,
+      deviceName: null,
+      deviceKind: null,
+      extra: {},
+    }));
+    const parsed = JSON.parse(
+      buildDiagnosticExport(initialConsoleState, {selectedStableId: null, origin: 'auto'}, events),
+    );
+    expect(parsed.eventLog).toHaveLength(200);
+    expect(parsed.eventLog[0].id).toBe('e0');
+    expect(parsed.eventLog[0].text).toBe('Paused by user');
+    expect(parsed.eventLog[0].time).toBe(new Date(1_700_000_000_000).toISOString());
   });
 });
 

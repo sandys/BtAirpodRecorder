@@ -5,6 +5,13 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import com.robustbluetoothheadsetvoicenotes.recorder.events.EventReason
+import com.robustbluetoothheadsetvoicenotes.recorder.events.EventSeverity
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RecorderEventHub
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RecorderEventLog
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RecorderEvents
+import com.robustbluetoothheadsetvoicenotes.recorder.events.RouteLossReason
+import com.robustbluetoothheadsetvoicenotes.router.AudioDeviceIdentity
 import com.robustbluetoothheadsetvoicenotes.router.AudioDeviceKind
 import com.robustbluetoothheadsetvoicenotes.router.BluetoothAudioRouter
 import com.robustbluetoothheadsetvoicenotes.router.RouteLossDecision
@@ -79,6 +86,15 @@ class RecorderCoordinator(
         SupervisorJob() + Dispatchers.Default +
             CoroutineExceptionHandler { _, t -> Log.e("RecorderCoordinator", "Unhandled error", t) },
     ),
+    /**
+     * Observability only (decision 29): records why the recorder paused/resumed etc.
+     * Nothing here changes behaviour; every call is guarded by [ev].
+     */
+    val events: RecorderEvents = RecorderEvents(
+        RecorderEventLog(),
+        wallClock = { System.currentTimeMillis() },
+        uptimeClock = { SystemClock.elapsedRealtime() },
+    ),
 ) {
     fun interface StateListener { fun onStateChanged(state: RecorderState) }
 
@@ -102,7 +118,58 @@ class RecorderCoordinator(
 
     /** Session device was listed at the previous route signal (edge detector for D1b). */
     @Volatile private var sessionDeviceAvailable: Boolean = true
-    private val routerListener = BluetoothAudioRouter.Listener { onRouteSignal() }
+    private val routerListener = BluetoothAudioRouter.Listener { snapshot ->
+        observeRouter(snapshot)
+        onRouteSignal()
+    }
+
+    /** Never lets an event-log failure reach recorder logic. */
+    private inline fun ev(block: RecorderEvents.() -> Unit) {
+        try {
+            events.block()
+        } catch (e: Exception) {
+            Log.w(TAG, "event log failed", e)
+        }
+    }
+
+    private fun AudioDeviceIdentity.toEventDevice() =
+        RecorderEvents.DeviceInfo(stableId, productName, kind.name)
+
+    /** Device connect/disconnect and communication-device changes come from router snapshots. */
+    private fun observeRouter(snapshot: BluetoothAudioRouter.Snapshot) {
+        ev {
+            onDevices(snapshot.devices.communication.map { it.toEventDevice() })
+            onCommunicationDevice(snapshot.communicationDevice?.toEventDevice())
+        }
+    }
+
+    /** Route/phase facts for an event; defaults read the live state. */
+    private fun evCtx(
+        before: RecorderStatePhase?,
+        after: RecorderStatePhase? = state.phase,
+        requested: String? = state.route.requestedStableId,
+        communication: String? = state.route.communicationStableId,
+        recorder: String? = state.route.recorderRoutedStableId,
+    ) = RecorderEvents.EventContext(before?.name, after?.name, requested, communication, recorder)
+
+    private fun configSummary(config: RecorderConfig): Map<String, String> = mapOf(
+        "engine" to config.engine.name,
+        "sampleRate" to config.sampleRate.toString(),
+        "bitRate" to config.bitRate.toString(),
+        "channels" to config.channelCount.toString(),
+        "audioSource" to config.audioSource.name,
+        "audioMode" to config.audioMode.name,
+        "allowSameDeviceResume" to config.allowSameDeviceResume.toString(),
+    )
+
+    /** Which resume path is running (user / automatic attempt n of max). */
+    private class ResumeOrigin(
+        val kind: RecorderEvents.ResumeKind,
+        val attempt: Int = 0,
+        val max: Int = 0,
+    ) {
+        val label: String? get() = if (kind == RecorderEvents.ResumeKind.AUTO) "$attempt/$max" else null
+    }
 
     fun addListener(listener: StateListener) {
         listeners.addIfAbsent(listener)
@@ -168,6 +235,15 @@ class RecorderCoordinator(
     suspend fun start(config: RecorderConfig): RecorderState = runOperation(
         cancellableByStop = true,
         onCancelledByStop = {
+            ev {
+                error(
+                    "START_CANCELLED",
+                    "Start was cancelled by stop().",
+                    evCtx(state.phase, RecorderStatePhase.ERROR),
+                    endsSession = false,
+                    severity = EventSeverity.WARNING,
+                )
+            }
             RecorderStateMachine.error(state, "START_CANCELLED", "Start was cancelled by stop().")
         },
     ) {
@@ -186,6 +262,19 @@ class RecorderCoordinator(
     private suspend fun startLocked(config: RecorderConfig): RecorderState {
         if (state.phase != RecorderStatePhase.IDLE && state.phase != RecorderStatePhase.ERROR) {
             return state
+        }
+        ev {
+            startRequested(
+                config.selectedStableId,
+                configSummary(config),
+                evCtx(
+                    state.phase,
+                    RecorderStatePhase.PREPARING,
+                    requested = config.selectedStableId,
+                    communication = null,
+                    recorder = null,
+                ),
+            )
         }
         if (!ScopedPermissions.hasRecordAudio(context)) {
             return fail("PERMISSION_DENIED", "RECORD_AUDIO permission is required.")
@@ -221,6 +310,13 @@ class RecorderCoordinator(
         }
 
         publish(RecorderStateMachine.awaitingRoute(state))
+        ev {
+            stateTransition(
+                EventReason.STATE_AWAITING_ROUTE,
+                "Requesting the communication route (up to 8 s)",
+                evCtx(RecorderStatePhase.PREPARING),
+            )
+        }
         val routeResult = router.select(config.selectedStableId, config.audioMode)
         if (routeResult !is BluetoothAudioRouter.SelectionResult.Confirmed &&
             routeResult !is BluetoothAudioRouter.SelectionResult.BuiltInMic
@@ -280,9 +376,29 @@ class RecorderCoordinator(
         )
         if (verified.phase != RecorderStatePhase.RECORDING) {
             abortSession(finalizeEngine = true)
+            ev {
+                error(
+                    verified.errorCode ?: "ROUTE_VERIFICATION_FAILED",
+                    verified.errorMessage ?: "Route not verified.",
+                    evCtx(
+                        RecorderStatePhase.AWAITING_ROUTE,
+                        RecorderStatePhase.ERROR,
+                        requested = config.selectedStableId,
+                        communication = verified.route.communicationStableId,
+                        recorder = verified.route.recorderRoutedStableId,
+                    ),
+                    endsSession = true,
+                )
+            }
             return publishAndReturn(verified)
         }
         publish(verified)
+        ev {
+            startSucceeded(
+                evCtx(RecorderStatePhase.AWAITING_ROUTE, RecorderStatePhase.RECORDING),
+                output.name,
+            )
+        }
         // Callbacks fired while AWAITING_ROUTE were ignored; re-check now that
         // the session is RECORDING (also releases the engine's route gate).
         onRouteSignal()
@@ -302,6 +418,7 @@ class RecorderCoordinator(
             // The engine may still be capturing: do not report a half-paused session.
             return terminateWithError("PAUSE_FAILED", failure.message ?: "Pause failed")
         }
+        ev { userPaused(evCtx(RecorderStatePhase.RECORDING, RecorderStatePhase.PAUSED)) }
         return publishAndReturn(RecorderStateMachine.pausedByUser(state))
     }
 
@@ -315,7 +432,14 @@ class RecorderCoordinator(
                     state
                 } else {
                     val recordingEngine = engine
-                    if (recordingEngine == null) state else attemptVerifiedResume(recordingEngine)
+                    if (recordingEngine == null) {
+                        state
+                    } else {
+                        attemptVerifiedResume(
+                            recordingEngine,
+                            ResumeOrigin(RecorderEvents.ResumeKind.USER),
+                        )
+                    }
                 }
             }
         }
@@ -372,13 +496,26 @@ class RecorderCoordinator(
         return ResumeAttempt(router.routeStatus(target, routedId), null)
     }
 
-    private suspend fun attemptVerifiedResume(recordingEngine: RecordingEngine): RecorderState {
+    private suspend fun attemptVerifiedResume(
+        recordingEngine: RecordingEngine,
+        origin: ResumeOrigin,
+    ): RecorderState {
         val config = activeConfig ?: return state
         if (state.phase == RecorderStatePhase.PAUSED_ROUTE_LOST && !config.allowSameDeviceResume) {
             return state
         }
+        val startPhase = state.phase
         val target = config.selectedStableId
         if (!rerouteForResume(recordingEngine, target, config.audioMode)) {
+            ev {
+                resumeFailed(
+                    origin.kind,
+                    "RESUME_ROUTE_UNAVAILABLE",
+                    "could not re-establish the requested input",
+                    evCtx(startPhase, startPhase),
+                    origin.label,
+                )
+            }
             return publishAndReturn(
                 RecorderStateMachine.rejected(
                     state,
@@ -390,18 +527,45 @@ class RecorderCoordinator(
         val attempt = resumeAndVerify(recordingEngine, target)
         val route = attempt.route
             ?: return terminateWithError("RESUME_FAILED", attempt.failure ?: "Resume failed")
-        val resumed = RecorderStateMachine.resumed(
+        val resumedState = RecorderStateMachine.resumed(
             state,
             route.communicationStableId,
             route.recorderRoutedStableId,
         )
-        return if (resumed.route.verifiedOnRequestedDevice) {
+        return if (resumedState.route.verifiedOnRequestedDevice) {
             routeLossDetector.reset()
-            val published = publishAndReturn(resumed)
+            ev {
+                resumed(
+                    origin.kind,
+                    evCtx(
+                        startPhase,
+                        RecorderStatePhase.RECORDING,
+                        communication = route.communicationStableId,
+                        recorder = route.recorderRoutedStableId,
+                    ),
+                    origin.label,
+                )
+            }
+            val published = publishAndReturn(resumedState)
             onRouteSignal()
             published
         } else {
             runCatching { recordingEngine.pause() }
+            ev {
+                resumeFailed(
+                    origin.kind,
+                    "RESUME_ROUTE_NOT_VERIFIED",
+                    "route not verified after resume " +
+                        "(communication=${route.communicationStableId}, recorder=${route.recorderRoutedStableId})",
+                    evCtx(
+                        startPhase,
+                        startPhase,
+                        communication = route.communicationStableId,
+                        recorder = route.recorderRoutedStableId,
+                    ),
+                    origin.label,
+                )
+            }
             publishAndReturn(
                 RecorderStateMachine.switchFailed(
                     state,
@@ -425,23 +589,40 @@ class RecorderCoordinator(
      * The session's requested device changes only after verification; on any
      * failure the session stays paused with an error code and truthful route.
      */
-    suspend fun switchInput(stableId: String?): RecorderState {
+    suspend fun switchInput(stableId: String?, origin: String = ORIGIN_UNKNOWN): RecorderState {
         cancelAutoResume()
         return runOperation(cancellableByStop = true) {
-            guarded("SWITCH_FAILED") { switchInputLocked(stableId) }
+            guarded("SWITCH_FAILED") { switchInputLocked(stableId, origin) }
         }
     }
 
-    private suspend fun switchInputLocked(stableId: String?): RecorderState {
+    private suspend fun switchInputLocked(stableId: String?, origin: String): RecorderState {
         val recordingEngine = engine
         val config = activeConfig
         if (recordingEngine == null || config == null) {
+            ev {
+                error(
+                    RecorderRoutePolicy.CODE_SWITCH_NOT_ALLOWED,
+                    "No active recording session.",
+                    evCtx(state.phase, state.phase),
+                    endsSession = false,
+                    severity = EventSeverity.WARNING,
+                )
+            }
             return publishAndReturn(
                 RecorderStateMachine.rejected(
                     state,
                     RecorderRoutePolicy.CODE_SWITCH_NOT_ALLOWED,
                     "No active recording session.",
                 ),
+            )
+        }
+        ev {
+            switchRequested(
+                config.selectedStableId,
+                stableId,
+                origin,
+                evCtx(state.phase, state.phase, requested = config.selectedStableId),
             )
         }
         val targetIdentity = stableId?.let { id ->
@@ -460,14 +641,24 @@ class RecorderCoordinator(
         return when (plan) {
             RecorderRoutePolicy.SwitchPlan.Noop -> {
                 // Already on that device: a stale rejected-switch error no longer applies (G6).
+                ev { switchNoop(stableId, evCtx(state.phase, state.phase)) }
                 val cleared = RecorderStateMachine.errorCleared(state)
                 if (cleared === state) state else publishAndReturn(cleared)
             }
-            is RecorderRoutePolicy.SwitchPlan.Reject -> publishAndReturn(
-                RecorderStateMachine.rejected(state, plan.code, plan.message),
-            )
+            is RecorderRoutePolicy.SwitchPlan.Reject -> {
+                ev {
+                    error(
+                        plan.code,
+                        plan.message,
+                        evCtx(state.phase, state.phase),
+                        endsSession = false,
+                        severity = EventSeverity.WARNING,
+                    )
+                }
+                publishAndReturn(RecorderStateMachine.rejected(state, plan.code, plan.message))
+            }
             is RecorderRoutePolicy.SwitchPlan.Proceed ->
-                performSwitch(recordingEngine, config, stableId, plan)
+                performSwitch(recordingEngine, config, stableId, plan, origin)
         }
     }
 
@@ -476,6 +667,7 @@ class RecorderCoordinator(
         config: RecorderConfig,
         target: String?,
         plan: RecorderRoutePolicy.SwitchPlan.Proceed,
+        origin: String,
     ): RecorderState {
         val startPhase = state.phase
         cancelRouteLossJob()
@@ -484,6 +676,7 @@ class RecorderCoordinator(
             if (failure != null) {
                 return terminateWithError("PAUSE_FAILED", failure.message ?: "Pause failed")
             }
+            ev { switchPaused(evCtx(startPhase, RecorderStatePhase.PAUSED)) }
             publish(RecorderStateMachine.pausedForSwitch(state))
         }
         val targetConfig = config.copy(selectedStableId = target)
@@ -500,6 +693,20 @@ class RecorderCoordinator(
             val rerouted = router.routeStatus(target, recordingEngine.routedDevice?.stableId)
             activeConfig = targetConfig
             sessionDeviceAvailable = true
+            ev {
+                switchCommitted(
+                    config.selectedStableId,
+                    target,
+                    origin,
+                    evCtx(
+                        startPhase,
+                        state.phase,
+                        requested = target,
+                        communication = rerouted.communicationStableId,
+                        recorder = rerouted.recorderRoutedStableId,
+                    ),
+                )
+            }
             return publishAndReturn(
                 RecorderStateMachine.switchCommitted(
                     state,
@@ -513,21 +720,32 @@ class RecorderCoordinator(
         val attempt = resumeAndVerify(recordingEngine, target)
         val route = attempt.route
             ?: return terminateWithError("RESUME_FAILED", attempt.failure ?: "Resume failed")
-        val resumed = RecorderStateMachine.switchCommitted(
+        val resumedState = RecorderStateMachine.switchCommitted(
             state,
             RecorderStatePhase.RECORDING,
             target,
             route.communicationStableId,
             route.recorderRoutedStableId,
         )
-        if (!resumed.route.verifiedOnRequestedDevice) {
+        if (!resumedState.route.verifiedOnRequestedDevice) {
             runCatching { recordingEngine.pause() }
             return failSwitch(startPhase, target, route)
         }
         activeConfig = targetConfig
         sessionDeviceAvailable = true
         routeLossDetector.reset()
-        val published = publishAndReturn(resumed)
+        val switchCtx = evCtx(
+            state.phase,
+            RecorderStatePhase.RECORDING,
+            requested = target,
+            communication = route.communicationStableId,
+            recorder = route.recorderRoutedStableId,
+        )
+        ev {
+            resumed(RecorderEvents.ResumeKind.SWITCH, switchCtx, null)
+            switchCommitted(config.selectedStableId, target, origin, switchCtx)
+        }
+        val published = publishAndReturn(resumedState)
         // Release the engine's route gate / start watching the new device.
         onRouteSignal()
         return published
@@ -538,20 +756,38 @@ class RecorderCoordinator(
         startPhase: RecorderStatePhase,
         target: String?,
         actual: RouteStatus,
-    ): RecorderState = publishAndReturn(
-        RecorderStateMachine.switchFailed(
-            state,
-            RecorderRoutePolicy.phaseAfterFailedSwitch(startPhase),
+    ): RecorderState {
+        val message = RecorderRoutePolicy.switchFailureMessage(
+            target,
             actual.communicationStableId,
             actual.recorderRoutedStableId,
-            RecorderRoutePolicy.CODE_SWITCH_ROUTE_FAILED,
-            RecorderRoutePolicy.switchFailureMessage(
-                target,
+        )
+        val after = RecorderRoutePolicy.phaseAfterFailedSwitch(startPhase)
+        ev {
+            error(
+                RecorderRoutePolicy.CODE_SWITCH_ROUTE_FAILED,
+                message,
+                evCtx(
+                    startPhase,
+                    after,
+                    communication = actual.communicationStableId,
+                    recorder = actual.recorderRoutedStableId,
+                ),
+                endsSession = false,
+                severity = EventSeverity.WARNING,
+            )
+        }
+        return publishAndReturn(
+            RecorderStateMachine.switchFailed(
+                state,
+                after,
                 actual.communicationStableId,
                 actual.recorderRoutedStableId,
+                RecorderRoutePolicy.CODE_SWITCH_ROUTE_FAILED,
+                message,
             ),
-        ),
-    )
+        )
+    }
 
     // ------------------------------------------------------------- auto-resume
 
@@ -575,8 +811,9 @@ class RecorderCoordinator(
     private suspend fun runAutoResume(expectedStableId: String?) {
         var retriesDone = 0
         while (true) {
+            val attemptNo = retriesDone + 1
             mutex.withLock {
-                guarded("RESUME_FAILED") { autoResumeLocked(expectedStableId) }
+                guarded("RESUME_FAILED") { autoResumeLocked(expectedStableId, attemptNo) }
             }
             val config = activeConfig ?: return
             if (config.selectedStableId != expectedStableId) return
@@ -586,18 +823,42 @@ class RecorderCoordinator(
                 config.allowSameDeviceResume,
                 expectedStableId,
                 isDeviceAvailable(expectedStableId),
-            ) ?: return
+            )
+            if (delayMs == null) {
+                if (state.phase == RecorderStatePhase.PAUSED_ROUTE_LOST) {
+                    val why = when {
+                        !config.allowSameDeviceResume -> "DISABLED"
+                        !isDeviceAvailable(expectedStableId) -> "DEVICE_UNAVAILABLE"
+                        else -> "RETRIES_EXHAUSTED"
+                    }
+                    ev {
+                        autoResumeGaveUp(
+                            evCtx(RecorderStatePhase.PAUSED_ROUTE_LOST),
+                            why,
+                            attemptNo,
+                        )
+                    }
+                }
+                return
+            }
             retriesDone++
             delay(delayMs)
         }
     }
 
-    private suspend fun autoResumeLocked(expectedStableId: String?): RecorderState {
+    private suspend fun autoResumeLocked(expectedStableId: String?, attemptNo: Int): RecorderState {
         val config = activeConfig ?: return state
         val recordingEngine = engine ?: return state
         if (state.phase != RecorderStatePhase.PAUSED_ROUTE_LOST) return state
         if (config.selectedStableId != expectedStableId) return state
-        return attemptVerifiedResume(recordingEngine)
+        return attemptVerifiedResume(
+            recordingEngine,
+            ResumeOrigin(
+                RecorderEvents.ResumeKind.AUTO,
+                attemptNo,
+                1 + RecorderRoutePolicy.AUTO_RESUME_MAX_RETRIES,
+            ),
+        )
     }
 
     // -------------------------------------------------------------------- stop
@@ -623,14 +884,17 @@ class RecorderCoordinator(
      */
     fun reportFailure(code: String, message: String): Job = launchLocked(cancellableByStop = false) {
         when (state.phase) {
-            RecorderStatePhase.IDLE, RecorderStatePhase.ERROR ->
+            RecorderStatePhase.IDLE, RecorderStatePhase.ERROR -> {
+                ev { error(code, message, evCtx(state.phase, RecorderStatePhase.ERROR), endsSession = true) }
                 publish(RecorderStateMachine.error(state, code, message))
+            }
             else -> terminateWithError(code, message)
         }
     }
 
     private suspend fun stopLocked(): RecorderState {
         if (state.phase == RecorderStatePhase.IDLE) return state
+        val before = state.phase
         publish(RecorderStateMachine.stopping(state))
         val output = activeOutput
         val hadEngine = engine != null
@@ -640,6 +904,14 @@ class RecorderCoordinator(
             // engine.stop() failed (e.g. too short to contain a frame): the file is
             // not a valid recording. Delete it and say so.
             output?.delete()
+            ev {
+                error(
+                    "STOP_FAILED",
+                    "Recording could not be finalized and was discarded.",
+                    evCtx(before, RecorderStatePhase.IDLE),
+                    endsSession = true,
+                )
+            }
             return publishAndReturn(
                 RecorderStateMachine.idle().copy(
                     errorCode = "STOP_FAILED",
@@ -647,6 +919,7 @@ class RecorderCoordinator(
                 ),
             )
         }
+        ev { stopped(evCtx(before, RecorderStatePhase.IDLE), output?.name) }
         return publishAndReturn(RecorderStateMachine.idle())
     }
 
@@ -657,6 +930,7 @@ class RecorderCoordinator(
      * only if valid) and released, route cleared, phase ERROR with [code].
      */
     private suspend fun terminateWithError(code: String, message: String): RecorderState {
+        val before = state.phase
         val output = activeOutput
         val hadEngine = engine != null
         val finalized = teardownSession(finalizeEngine = true)
@@ -664,6 +938,14 @@ class RecorderCoordinator(
         val keepOutput = hadEngine && finalized
         if (!keepOutput) output?.delete()
         val base = state
+        ev {
+            error(
+                code,
+                message,
+                evCtx(before, RecorderStatePhase.ERROR),
+                endsSession = true,
+            )
+        }
         return publishAndReturn(
             RecorderStateMachine.error(
                 base.copy(outputFilePath = if (keepOutput) base.outputFilePath else null),
@@ -727,7 +1009,11 @@ class RecorderCoordinator(
         val wasAvailable = sessionDeviceAvailable
         sessionDeviceAvailable = available
         when (state.phase) {
-            RecorderStatePhase.RECORDING -> evaluateLiveRoute(config)
+            RecorderStatePhase.RECORDING -> {
+                val routed = engine?.routedDevice
+                ev { onRecorderRouted(routed?.stableId, routed?.productName) }
+                evaluateLiveRoute(config)
+            }
             RecorderStatePhase.PAUSED_ROUTE_LOST -> {
                 if (RecorderRoutePolicy.shouldAutoResume(
                         state.phase,
@@ -737,7 +1023,12 @@ class RecorderCoordinator(
                         available,
                     )
                 ) {
+                    ev { autoResumeEdge(evCtx(RecorderStatePhase.PAUSED_ROUTE_LOST)) }
                     scheduleAutoResume(sessionId)
+                } else if (sessionId != null && !wasAvailable && available &&
+                    !config.allowSameDeviceResume
+                ) {
+                    ev { autoResumeDisabled(evCtx(RecorderStatePhase.PAUSED_ROUTE_LOST)) }
                 }
             }
             else -> Unit
@@ -747,9 +1038,11 @@ class RecorderCoordinator(
     private fun evaluateLiveRoute(config: RecorderConfig) {
         // Built-in-mic sessions are watched too: a Bluetooth device connecting
         // mid-recording can move the input away from the phone mic.
-        when (val decision = evaluateRoute(config)) {
+        val evaluation = evaluateRoute(config)
+        when (val decision = evaluation.decision) {
             RouteLossDecision.KeepRecording -> {
                 cancelRouteLossJob()
+                ev { routeLossCleared(evaluation.context(state.phase)) }
                 engine?.confirmRoute()
             }
             RouteLossDecision.PauseNow -> {
@@ -760,6 +1053,12 @@ class RecorderCoordinator(
             }
             is RouteLossDecision.Pending -> {
                 if (routeLossJob.get()?.isActive != true) {
+                    ev {
+                        routeLossPending(
+                            evaluation.context(state.phase),
+                            decision.untilMs - SystemClock.elapsedRealtime(),
+                        )
+                    }
                     scheduleRouteRecheck(decision.untilMs, cancelPrevious = true)
                 }
             }
@@ -770,13 +1069,34 @@ class RecorderCoordinator(
         routeLossJob.getAndSet(null)?.cancel()
     }
 
-    private fun evaluateRoute(config: RecorderConfig): RouteLossDecision {
+    /** What the detector saw, so the event log can say which input triggered a pause. */
+    private class RouteEvaluation(
+        val decision: RouteLossDecision,
+        val requested: String?,
+        val communicationConfirmed: Boolean,
+        val communicationStableId: String?,
+        val recorderRouted: String?,
+    ) {
+        fun context(phase: RecorderStatePhase, after: RecorderStatePhase = phase) =
+            RecorderEvents.EventContext(phase.name, after.name, requested, communicationStableId, recorderRouted)
+    }
+
+    private fun evaluateRoute(config: RecorderConfig): RouteEvaluation {
         val requested = config.selectedStableId
-        return routeLossDetector.evaluate(
+        val communicationConfirmed = requested == null || router.isCommunicationConfirmedOn(requested)
+        val recorderRouted = engine?.routedDevice?.stableId
+        val decision = routeLossDetector.evaluate(
             SystemClock.elapsedRealtime(),
             requested,
-            requested == null || router.isCommunicationConfirmedOn(requested),
-            engine?.routedDevice?.stableId,
+            communicationConfirmed,
+            recorderRouted,
+        )
+        return RouteEvaluation(
+            decision,
+            requested,
+            communicationConfirmed,
+            router.routeStatus(requested, recorderRouted).communicationStableId,
+            recorderRouted,
         )
     }
 
@@ -799,10 +1119,30 @@ class RecorderCoordinator(
         mutex.withLock {
             val config = activeConfig ?: return@withLock
             if (state.phase != RecorderStatePhase.RECORDING) return@withLock
-            when (val decision = evaluateRoute(config)) {
-                RouteLossDecision.KeepRecording -> engine?.confirmRoute()
+            val evaluation = evaluateRoute(config)
+            when (val decision = evaluation.decision) {
+                RouteLossDecision.KeepRecording -> {
+                    ev { routeLossCleared(evaluation.context(state.phase)) }
+                    engine?.confirmRoute()
+                }
                 RouteLossDecision.PauseNow -> {
+                    val before = state.phase
                     runCatching { engine?.pause() }
+                    ev {
+                        routePaused(
+                            RouteLossReason.classify(
+                                evaluation.requested,
+                                evaluation.communicationConfirmed,
+                                evaluation.recorderRouted,
+                            ),
+                            evaluation.context(before, RecorderStatePhase.PAUSED_ROUTE_LOST),
+                            RouteLossReason.trigger(
+                                evaluation.requested,
+                                evaluation.communicationConfirmed,
+                                evaluation.recorderRouted,
+                            ),
+                        )
+                    }
                     publish(RecorderStateMachine.pausedByRouteLoss(state))
                 }
                 is RouteLossDecision.Pending ->
@@ -869,8 +1209,10 @@ class RecorderCoordinator(
         return fail(code, message)
     }
 
-    private fun fail(code: String, message: String): RecorderState =
-        publishAndReturn(RecorderStateMachine.error(state, code, message))
+    private fun fail(code: String, message: String): RecorderState {
+        ev { error(code, message, evCtx(state.phase, RecorderStatePhase.ERROR), endsSession = true) }
+        return publishAndReturn(RecorderStateMachine.error(state, code, message))
+    }
 
     private fun publishAndReturn(next: RecorderState): RecorderState {
         publish(next)
@@ -879,11 +1221,16 @@ class RecorderCoordinator(
 
     companion object {
         private const val TAG = "RecorderCoordinator"
+        const val ORIGIN_UNKNOWN = "unknown"
         private const val RECORDER_ROUTE_TIMEOUT_MS = 3_000L
 
         fun create(context: Context): RecorderCoordinator {
             val app = context.applicationContext
-            return RecorderCoordinator(app, BluetoothAudioRouter(app))
+            return RecorderCoordinator(
+                app,
+                BluetoothAudioRouter(app),
+                events = RecorderEventHub.get(app).events,
+            )
         }
     }
 }

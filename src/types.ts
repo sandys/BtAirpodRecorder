@@ -113,4 +113,46 @@ export const RECORDER_EVENT = {
   STATE_CHANGED: 'RobustBluetoothHeadsetVoiceNotes:stateChanged',
   /** Payload: AudioDeviceIdentity[] (communication-capable devices). */
   DEVICES_CHANGED: 'RobustBluetoothHeadsetVoiceNotes:devicesChanged',
+  /** Payload: RecorderEvent (one new entry of the recorder event log). */
+  EVENT_LOGGED: 'RobustBluetoothHeadsetVoiceNotes:eventLogged',
 } as const;
+
+export type RecorderEventSeverity = 'info' | 'warning' | 'error';
+
+export type RecorderEventType =
+  | 'DEVICE'
+  | 'ROUTE'
+  | 'PAUSE'
+  | 'RESUME'
+  | 'AUTO_RESUME'
+  | 'ACTION'
+  | 'ERROR'
+  | 'STATE';
+
+/**
+ * One entry of the native recorder event log (observability only).
+ * `reason` is a stable code (see src/eventLogFormat.ts); `message` is the native
+ * English fallback text. Ids/names may be null when not applicable.
+ */
+export interface RecorderEvent {
+  id: string;
+  /** Wall clock, epoch ms. */
+  timeMs: number;
+  /** Monotonic elapsedRealtime ms (for intervals). */
+  uptimeMs: number;
+  type: RecorderEventType;
+  severity: RecorderEventSeverity;
+  reason: string;
+  message: string;
+  sessionId: string | null;
+  phaseBefore: string | null;
+  phaseAfter: string | null;
+  requestedStableId: string | null;
+  requestedName: string | null;
+  communicationStableId: string | null;
+  recorderRoutedStableId: string | null;
+  deviceStableId: string | null;
+  deviceName: string | null;
+  deviceKind: string | null;
+  extra: Record<string, string>;
+}

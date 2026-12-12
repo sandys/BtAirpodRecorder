@@ -9,6 +9,7 @@ import type {
   AudioDeviceIdentity,
   Diagnostics,
   RecorderConfig,
+  RecorderEvent,
   RecordingFile,
   RecorderState,
 } from './types';
@@ -26,7 +27,9 @@ interface RobustBluetoothHeadsetVoiceNotesNative {
   startRecording(config: RecorderConfig): Promise<RecorderState>;
   pauseRecording(): Promise<RecorderState>;
   resumeRecording(): Promise<RecorderState>;
-  switchInput(stableId: string | null): Promise<RecorderState>;
+  switchInput(stableId: string | null, origin: string | null): Promise<RecorderState>;
+  getEventLog(limit: number): Promise<RecorderEvent[]>;
+  clearEventLog(): Promise<void>;
   stopRecording(): Promise<RecorderState>;
   listRecordings(): Promise<RecordingFile[]>;
   playRecording(path: string): Promise<void>;
@@ -71,8 +74,12 @@ export const RobustBluetoothHeadsetVoiceNotes = {
     native().startRecording(config),
   pauseRecording: async (): Promise<RecorderState> => native().pauseRecording(),
   resumeRecording: async (): Promise<RecorderState> => native().resumeRecording(),
-  switchInput: async (stableId: string | null): Promise<RecorderState> =>
-    native().switchInput(stableId),
+  /** @param origin why the app asked for the switch ('user' | 'new-connection'); logged only. */
+  switchInput: async (stableId: string | null, origin?: string): Promise<RecorderState> =>
+    native().switchInput(stableId, origin ?? null),
+  /** Newest-first recorder event log (at most `limit` entries). */
+  getEventLog: async (limit: number = 500): Promise<RecorderEvent[]> => native().getEventLog(limit),
+  clearEventLog: async (): Promise<void> => native().clearEventLog(),
   stopRecording: async (): Promise<RecorderState> => native().stopRecording(),
   listRecordings: async (): Promise<RecordingFile[]> => native().listRecordings(),
   playRecording: async (path: string): Promise<void> => native().playRecording(path),
@@ -88,6 +95,7 @@ export type {
   AudioDeviceIdentity,
   Diagnostics,
   RecorderConfig,
+  RecorderEvent,
   RecordingFile,
   RecorderState,
 };

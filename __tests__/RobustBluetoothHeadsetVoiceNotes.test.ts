@@ -22,6 +22,15 @@ describe('RobustBluetoothHeadsetVoiceNotes bridge (JS-only env)', () => {
     await expect(RobustBluetoothHeadsetVoiceNotes.getState()).rejects.toThrow(/not linked/);
   });
 
+  it('exposes the event-log API and rejects with the linking error without the native module', async () => {
+    expect(typeof RobustBluetoothHeadsetVoiceNotes.getEventLog).toBe('function');
+    expect(typeof RobustBluetoothHeadsetVoiceNotes.clearEventLog).toBe('function');
+    await expect(RobustBluetoothHeadsetVoiceNotes.getEventLog(10)).rejects.toThrow(/not linked/);
+    await expect(RobustBluetoothHeadsetVoiceNotes.clearEventLog()).rejects.toThrow(/not linked/);
+    await expect(RobustBluetoothHeadsetVoiceNotes.switchInput(null, 'user')).rejects.toThrow(/not linked/);
+    expect(RECORDER_EVENT.EVENT_LOGGED).toBe('RobustBluetoothHeadsetVoiceNotes:eventLogged');
+  });
+
   it('defines route/event constants', () => {
     expect(RECORDER_EVENT.STATE_CHANGED).toBe('RobustBluetoothHeadsetVoiceNotes:stateChanged');
     expect(AudioDeviceKind.BLUETOOTH_A2DP).toBe('BLUETOOTH_A2DP');

@@ -2,8 +2,10 @@ import type {
   AudioDeviceIdentity,
   Diagnostics,
   RecorderConfig,
+  RecorderEvent,
   RecorderState,
 } from './types';
+import {EXPORT_EVENT_LIMIT, formatEventMessage} from './eventLogFormat';
 import {
   CaptureAudioMode,
   CaptureAudioSource,
@@ -210,6 +212,7 @@ export function routeVerdict(state: RecorderState | null): {
 export function buildDiagnosticExport(
   state: ConsoleState,
   selection: {selectedStableId: string | null; origin: 'auto' | 'user'},
+  eventLog: readonly RecorderEvent[] = [],
 ): string {
   return JSON.stringify(
     {
@@ -223,6 +226,12 @@ export function buildDiagnosticExport(
       communicationDevices: state.commDevices,
       inputDevices: state.inputDevices,
       outputDevices: state.outputDevices,
+      // Newest first; the last EXPORT_EVENT_LIMIT native recorder events (decision 29).
+      eventLog: eventLog.slice(0, EXPORT_EVENT_LIMIT).map(event => ({
+        ...event,
+        time: new Date(event.timeMs).toISOString(),
+        text: formatEventMessage(event),
+      })),
       logs: state.logs.map(entry => ({
         ...entry,
         ts: new Date(entry.ts).toISOString(),

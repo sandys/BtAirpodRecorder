@@ -29,6 +29,8 @@ import {
 import type {DeviceSelectionState} from './src/deviceSelection';
 import {isLiveSession} from './src/switchDecision';
 import {useLiveInputSwitch} from './src/useLiveInputSwitch';
+import {EventLogScreen} from './src/EventLogScreen';
+import {useEventLog} from './src/useEventLog';
 import type {AudioDeviceIdentity} from './src/types';
 import {
   AUDIO_MODE_CHOICES,
@@ -48,6 +50,8 @@ function App(): React.JSX.Element {
   const [state, dispatch] = useReducer(consoleReducer, initialConsoleState);
   const [selection, selectionDispatch] = useReducer(reduceDeviceSelection, initialDeviceSelection);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [eventLogOpen, setEventLogOpen] = useState(false);
+  const eventLog = useEventLog();
   const [recordings, setRecordings] = useState<RecordingFile[]>([]);
   const log = useCallback((level: 'info' | 'warn' | 'error', message: string) => {
     dispatch({type: 'LOG', level, message, ts: Date.now()});
@@ -192,7 +196,7 @@ function App(): React.JSX.Element {
   // pending and is applied once the session is live (useLiveInputSwitch).
   const performSwitch = useCallback((stableId: string | null, reason: 'user' | 'new-connection') => {
     log('info', `switch input (${reason}): ${stableId ?? 'phone mic'}`);
-    return runControl('switch', () => RobustBluetoothHeadsetVoiceNotes.switchInput(stableId));
+    return runControl('switch', () => RobustBluetoothHeadsetVoiceNotes.switchInput(stableId, reason));
   }, [log, runControl]);
   useLiveInputSwitch({
     selection,
@@ -200,6 +204,16 @@ function App(): React.JSX.Element {
     sessionStableId: route?.requestedStableId ?? null,
     perform: performSwitch,
   });
+
+  const openEventLog = useCallback(() => {
+    eventLog.markViewed();
+    eventLog.reload();
+    setEventLogOpen(true);
+  }, [eventLog]);
+  const closeEventLog = useCallback(() => {
+    eventLog.markViewed();
+    setEventLogOpen(false);
+  }, [eventLog]);
 
   const onChooseDevice = useCallback((stableId: string | null) => {
     selectionDispatch({type: 'USER_SELECT', stableId});
@@ -213,6 +227,13 @@ function App(): React.JSX.Element {
         recordingActive={recordingActive}
         pendingNextDevice={pendingNextDevice}
         onOpen={() => setSheetOpen(true)}
+      />
+      <EventLogEntry unseenPauses={eventLog.unseenPauses} total={eventLog.events.length} onOpen={openEventLog} />
+      <EventLogScreen
+        visible={eventLogOpen}
+        events={eventLog.events}
+        onClose={closeEventLog}
+        onClear={eventLog.clear}
       />
       <DeviceSheet
         visible={sheetOpen}
@@ -334,7 +355,7 @@ function App(): React.JSX.Element {
 
         <Section title={`Timestamped log (${state.logs.length})`}>
           <View style={styles.row}>
-            <Button title="Export JSON" onPress={() => Share.share({message: buildDiagnosticExport(state, selection)})} />
+            <Button title="Export JSON" onPress={() => Share.share({message: buildDiagnosticExport(state, selection, eventLog.events)})} />
             <Button title="Clear" onPress={() => dispatch({type: 'CLEAR_LOGS'})} />
           </View>
           {state.logs.slice().reverse().map((entry, index) => (
@@ -375,6 +396,37 @@ function DeviceSelector({selection, recordingActive, pendingNextDevice, onOpen}:
           </Text>
         </View>
         <Text style={styles.selectorChevron}>▲</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+/** Always-visible entry point to the recorder event log, with an unseen-pause badge. */
+function EventLogEntry({unseenPauses, total, onOpen}: {
+  unseenPauses: number;
+  total: number;
+  onOpen: () => void;
+}): React.JSX.Element {
+  const label = 'Event log. ' +
+    (unseenPauses > 0
+      ? `${unseenPauses} automatic ${unseenPauses === 1 ? 'pause' : 'pauses'} since you last looked. `
+      : 'No new automatic pauses. ') +
+    `${total} ${total === 1 ? 'event' : 'events'} recorded.`;
+  return (
+    <View style={styles.selectorWrap}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        accessibilityHint="Opens the list of why the recorder paused, resumed or lost a device"
+        onPress={onOpen}
+        style={({pressed}) => [styles.logEntry, pressed && styles.selectorPressed]}>
+        <Text style={styles.selectorName}>Event log</Text>
+        <Text style={styles.note}>why it paused or resumed</Text>
+        {unseenPauses > 0 && (
+          <View style={styles.badge} testID="event-log-badge">
+            <Text style={styles.badgeText}>{unseenPauses > 99 ? '99+' : String(unseenPauses)}</Text>
+          </View>
+        )}
       </Pressable>
     </View>
   );
@@ -474,6 +526,9 @@ const styles = StyleSheet.create({
   selectorText: {flex: 1},
   selectorCaption: {color: '#8ab4f8', fontSize: 11},
   selectorName: {color: '#fff', fontSize: 16},
+  logEntry: {flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 48, paddingHorizontal: 12, borderRadius: 12, backgroundColor: '#1a1a1f', borderWidth: 1, borderColor: '#333'},
+  badge: {minWidth: 24, height: 24, borderRadius: 12, paddingHorizontal: 6, alignItems: 'center', justifyContent: 'center', backgroundColor: '#f28b82', marginLeft: 'auto'},
+  badgeText: {color: '#000', fontSize: 12, fontWeight: '700'},
   selectorChevron: {color: '#8ab4f8', fontSize: 16, paddingHorizontal: 8},
   backdrop: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)'},
   sheet: {backgroundColor: '#121216', borderTopLeftRadius: 16, borderTopRightRadius: 16, padding: 16, maxHeight: '70%'},

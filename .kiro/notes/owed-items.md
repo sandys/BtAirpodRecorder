@@ -1,5 +1,9 @@
 # Owed items (update every turn)
 
+## Event log screen (user request: earbuds flap -> irritating pause/unpause; "u cant fix this"; app must show the reason)
+- Do NOT change pause/resume behaviour; add observability: native ring buffer + JSONL persistence, RN getEventLog/clearEventLog/eventLogged, Event log screen with filters/share, pure TS formatter, tests.
+- Sub-agent EL: RUNNING job sess_63085203-713d-40ed-986a-da449f91cd44. On completion: rerun validate:js + harness, push, CI compile/tests, then device-test (S0 + open the event log screen via UI dump) when the phone is back.
+
 ## On-device testing (re-runnable): tools/adb-docker/device-test.sh
 - Pipeline: attach (usbipd.py; now checks VID:PID enumeration, retries) -> latest green CI APK (cached by sha) -> exec-in transfer + sha256 verify (adb push stalls after ~1 MB over usbip) -> pm install -> stay-awake on, wait for unlock -> S0 cold-launch smoke (UI dump markers, pid, crash, JS errors) -> S1..S9 via run_acceptance --out -> summary + logs/device-test-history.jsonl with regressions vs the previous run.
 - FIRST RUN FOUND A LAUNCH CRASH present in EVERY CI APK so far: UnsatisfiedLinkError libreact_featureflagsjni.so (RN 0.76 merged SOs; MainApplication used SoLoader.init(this,false)). Fixed with OpenSourceMergedSoMapping. CORRECTION owed to the user: earlier "the app is built" claims were build-only; it never launched.

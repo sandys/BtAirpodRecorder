@@ -9,7 +9,7 @@ import type {ReactTestRenderer} from 'react-test-renderer';
 import App from '../App';
 import * as Bridge from '../src/RobustBluetoothHeadsetVoiceNotes';
 import {AudioDeviceKind, RecorderStatePhase as Phase} from '../src/types';
-import type {AudioDeviceIdentity, RecorderState} from '../src/types';
+import type {AudioDeviceIdentity, RecorderEvent, RecorderState} from '../src/types';
 
 type Listener = (payload: unknown) => void;
 // Created inside the (hoisted) jest.mock factory and read back through the mocked module.
@@ -18,6 +18,7 @@ interface Control {
   api: Record<string, jest.Mock>;
   devices: AudioDeviceIdentity[];
   state: RecorderState;
+  events: RecorderEvent[];
 }
 const ctl = (): Control => (Bridge as unknown as {__ctl: Control}).__ctl;
 
@@ -38,7 +39,7 @@ jest.mock('../src/RobustBluetoothHeadsetVoiceNotes', () => {
     bluetoothConnectPermissionGranted: true,
     recordAudioPermissionGranted: true,
   };
-  const control = {listeners: {}, api: {}, devices: [], state: null} as unknown as Control;
+  const control = {listeners: {}, api: {}, devices: [], state: null, events: []} as unknown as Control;
   const fn = (name: string, impl: () => unknown) => {
     control.api[name] = jest.fn(impl);
     return control.api[name];
@@ -61,6 +62,10 @@ jest.mock('../src/RobustBluetoothHeadsetVoiceNotes', () => {
       stopRecording: fn('stopRecording', async () => control.state),
       playRecording: fn('playRecording', async () => undefined),
       stopPlayback: fn('stopPlayback', async () => undefined),
+      getEventLog: fn('getEventLog', async () => control.events),
+      clearEventLog: fn('clearEventLog', async () => {
+        control.events = [];
+      }),
     },
     RobustBluetoothHeadsetVoiceNotesEvents: {
       addListener: (event: string, listener: Listener) => {
@@ -142,6 +147,7 @@ let renderer: ReactTestRenderer | undefined;
 beforeEach(() => {
   Object.keys(ctl().listeners).forEach(key => delete ctl().listeners[key]);
   ctl().devices = [];
+  ctl().events = [];
   ctl().state = recorderState(Phase.IDLE, null);
 });
 afterEach(() => {
@@ -160,7 +166,7 @@ describe('App live input switch wiring', () => {
     await emit(DEVICES_CHANGED, [A, B]);
 
     expect(ctl().api.switchInput).toHaveBeenCalledTimes(1);
-    expect(ctl().api.switchInput).toHaveBeenCalledWith(B.stableId);
+    expect(ctl().api.switchInput).toHaveBeenCalledWith(B.stableId, 'new-connection');
 
     // Later unrelated refreshes / state events never repeat the call.
     await emit(STATE_CHANGED, recorderState(Phase.RECORDING, B.stableId));
@@ -194,7 +200,7 @@ describe('App live input switch wiring', () => {
     ctl().state = recorderState(Phase.RECORDING, B.stableId); // result of the switch
     await setPhase(Phase.RECORDING, A.stableId);
     expect(ctl().api.switchInput).toHaveBeenCalledTimes(1);
-    expect(ctl().api.switchInput).toHaveBeenCalledWith(B.stableId);
+    expect(ctl().api.switchInput).toHaveBeenCalledWith(B.stableId, 'user');
 
     await emit(STATE_CHANGED, recorderState(Phase.RECORDING, B.stableId));
     expect(ctl().api.switchInput).toHaveBeenCalledTimes(1);
