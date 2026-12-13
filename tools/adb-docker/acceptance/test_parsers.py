@@ -44,6 +44,14 @@ class Helpers(unittest.TestCase):
         self.assertIn(["--es", "stable_id", "none"], [argv[i:i + 3] for i in range(len(argv))])
         self.assertNotIn("x", argv)
 
+    def test_hook_argv_quotes_text_with_spaces(self):
+        # adb shell re-splits on spaces: an instruction must stay one --es value.
+        argv = D.hook_command("p.k", "instruct", "c2", {"text": "Put the earbuds in the case NOW, don't wait"})
+        i = argv.index("text")
+        self.assertEqual(argv[i + 1], "'Put the earbuds in the case NOW, don'\"'\"'t wait'")
+        self.assertEqual(D.hook_command("p.k", "switch", "c3", {"stable_id": "BLUETOOTH_SCO:AA:BB"})[-1],
+                         "BLUETOOTH_SCO:AA:BB")
+
     def test_parse_acceptance_line(self):
         e = P.parse_acceptance_line("STATE seq=4 phase=PAUSED_ROUTE_LOST requested=none verified=false")
         self.assertEqual((e["kind"], e["phase"], e["verified"]), ("STATE", "PAUSED_ROUTE_LOST", "false"))

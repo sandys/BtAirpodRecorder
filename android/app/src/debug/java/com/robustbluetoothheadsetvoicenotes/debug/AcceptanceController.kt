@@ -234,6 +234,17 @@ object AcceptanceController {
                     }
                     "devices" -> logDevices()
                     "state" -> logState(coordinator.state)
+                    "instruct" -> {
+                        // Show the operator step in the app's persistent status notification
+                        // (single notification for the tester). text=none clears it.
+                        val raw = extras?.getString("text").orEmpty()
+                        val text = raw.takeUnless { it.isEmpty() || it.equals("none", true) }
+                        val shown = RecorderForegroundService.setOperatorInstruction(text)
+                        if (text != null && !shown) {
+                            ok = false
+                            err = "NO_STATUS_NOTIFICATION"
+                        }
+                    }
                     "exit" -> Unit
                     else -> {
                         ok = false

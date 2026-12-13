@@ -9,7 +9,9 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.robustbluetoothheadsetvoicenotes.R
@@ -50,6 +52,7 @@ class RecorderForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        running = this
         createChannel()
         coordinator = RecorderSessionOwner.get(this)
         replayingInitialState = true
@@ -125,9 +128,17 @@ class RecorderForegroundService : Service() {
     }
 
     private fun notifyState(text: String) {
+        lastStateText = text
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
             .notify(NOTIF_ID, buildNotification(text))
     }
+
+    /** Re-post the status notification (e.g. the operator instruction changed). */
+    private fun refreshNotification() {
+        notifyState(lastStateText ?: getString(R.string.rec_notif_title))
+    }
+
+    @Volatile private var lastStateText: String? = null
 
     private fun serviceAction(action: String, requestCode: Int): PendingIntent =
         PendingIntent.getService(
@@ -137,16 +148,25 @@ class RecorderForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-    private fun buildNotification(text: String): Notification =
-        NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(text)
+    private fun buildNotification(text: String): Notification {
+        val instruction = operatorInstruction
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(0, getString(R.string.rec_notif_pause), serviceAction(ACTION_PAUSE, 2))
             .addAction(0, getString(R.string.rec_notif_stop), serviceAction(ACTION_STOP, 3))
-            .build()
+        if (instruction != null) {
+            // Test runs: the single persistent notification carries the operator step, status second.
+            builder.setContentTitle("Test step: $instruction")
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText("$instruction\n\nStatus: $text"))
+        } else {
+            builder.setContentTitle(getString(R.string.app_name)).setContentText(text)
+        }
+        return builder.build()
+    }
 
     private fun createChannel() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -160,6 +180,7 @@ class RecorderForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (running === this) running = null
         coordinator.removeListener(stateListener)
         val phase = coordinator.state.phase
         val sessionActive = phase != RecorderStatePhase.IDLE && phase != RecorderStatePhase.ERROR
@@ -191,6 +212,23 @@ class RecorderForegroundService : Service() {
             context.startService(
                 Intent(context, RecorderForegroundService::class.java).setAction(ACTION_STOP),
             )
+        }
+
+        /**
+         * Operator instruction shown in the persistent status notification (used by the debug
+         * acceptance hook so a tester sees a single notification). null = normal status only.
+         */
+        @Volatile var operatorInstruction: String? = null
+            private set
+
+        @Volatile private var running: RecorderForegroundService? = null
+
+        /** Sets/clears the instruction; returns true if the status notification is showing it now. */
+        fun setOperatorInstruction(text: String?): Boolean {
+            operatorInstruction = text?.takeIf { it.isNotBlank() }
+            val service = running ?: return false
+            Handler(Looper.getMainLooper()).post { service.refreshNotification() }
+            return true
         }
     }
 }

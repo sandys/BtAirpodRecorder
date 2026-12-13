@@ -6,6 +6,7 @@ pure helpers (hook_command, parse_device_time). Python 3 stdlib only.
 import gzip
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -40,7 +41,9 @@ def hook_command(package: str, cmd: str, cid: str, extras: Optional[dict] = None
     for k, v in (extras or {}).items():
         if v is None:
             continue
-        argv += ["--ei", k, str(v)] if isinstance(v, int) and not isinstance(v, bool) else ["--es", k, str(v)]
+        # `adb shell` joins argv with spaces and the phone's shell re-splits it: quote values that need it
+        # (no-op for ids like BLUETOOTH_SCO:AA:BB or "none").
+        argv += ["--ei", k, str(v)] if isinstance(v, int) and not isinstance(v, bool) else ["--es", k, shlex.quote(str(v))]
     return argv
 
 
@@ -192,14 +195,20 @@ class Run:
             self.notify(None)
 
     def notify(self, message: Optional[str]) -> None:
-        """Show the operator instruction as a notification on the phone (None removes it). Best effort."""
+        """Show the operator instruction in ONE place: the app's persistent status notification when a
+        recording service is running, otherwise a single shell notification. None clears both. Best effort."""
         try:
             if message is None:
+                self.hook("instruct", {"text": "none"}, wait_s=8.0)
                 self.adb.shell("cmd notification cancel devicetest 2>/dev/null", timeout=15)
-            else:
-                quoted = "'" + message.replace("'", "'\\''") + "'"
-                self.adb.shell(f"cmd notification post -S bigtext -t 'Device test: do this now' devicetest {quoted}",
-                               timeout=15)
+                return
+            res = self.hook("instruct", {"text": message}, wait_s=8.0)
+            if res and res.get("ok") == "true":
+                self.adb.shell("cmd notification cancel devicetest 2>/dev/null", timeout=15)
+                return
+            quoted = shlex.quote(message)
+            self.adb.shell(f"cmd notification post -S bigtext -t 'Test step: do this now' devicetest {quoted}",
+                           timeout=15)
         except Exception:  # noqa: BLE001 - instructions are a convenience; never fail a scenario on them
             pass
 
