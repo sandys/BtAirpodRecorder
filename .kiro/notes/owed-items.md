@@ -1,5 +1,10 @@
 # Owed items (update every turn)
 
+## Basic UX (user, frustrated: "why are the most basic things not taken care of? clear record/pause/finish buttons at the top; auto-record only as an explicit setting, Shazam-style")
+- My failure: I shipped a console-first UI and never evaluated it as a user would. Acknowledged.
+- Sub-agent UX: RUNNING job sess_f8563963-4996-4a20-b95a-221e28b7dc8c: Paper BottomNavigation (Record / Recordings / Settings); Record/Pause/Finish at the top; auto-record-on-open setting (default OFF) with a Shazam-style big button; persisted settings via native SharedPreferences; readable recordings with delete.
+- device-test S0 now also requires Start/Pause/Finish on screen without scrolling, Start in the upper 60% (uncommitted until the UI lands, or it fails on the current build).
+
 ## UI rework (user: app covers the status bar; "make a decent app, use a theme library")
 - Cause: RN 0.77 + targetSdk 35 is edge-to-edge and our screens ignored insets. Fix: React Native Paper 5.15.5 (MD3) + safe-area-context 5.11.1 + vector icons; keep behaviour and the accessibility strings used by device_test S0.
 - Sub-agent UI: RUNNING job sess_63d7997f-c7e8-4882-be01-aba2d46a4894.

@@ -107,6 +107,8 @@ export interface RecordingFile {
   path: string;
   sizeBytes: number;
   modifiedAtMs: number;
+  /** Audio duration; absent when it could not be read cheaply. */
+  durationMs?: number;
 }
 
 export const RECORDER_EVENT = {
@@ -115,6 +117,8 @@ export const RECORDER_EVENT = {
   DEVICES_CHANGED: 'RobustBluetoothHeadsetVoiceNotes:devicesChanged',
   /** Payload: RecorderEvent (one new entry of the recorder event log). */
   EVENT_LOGGED: 'RobustBluetoothHeadsetVoiceNotes:eventLogged',
+  /** Payload: none. Playback ended on its own (end of file). */
+  PLAYBACK_ENDED: 'RobustBluetoothHeadsetVoiceNotes:playbackEnded',
 } as const;
 
 export type RecorderEventSeverity = 'info' | 'warning' | 'error';

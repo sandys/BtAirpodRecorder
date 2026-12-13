@@ -31,6 +31,13 @@ describe('RobustBluetoothHeadsetVoiceNotes bridge (JS-only env)', () => {
     expect(RECORDER_EVENT.EVENT_LOGGED).toBe('RobustBluetoothHeadsetVoiceNotes:eventLogged');
   });
 
+  it('exposes settings and delete wrappers that reject with the linking error', async () => {
+    await expect(RobustBluetoothHeadsetVoiceNotes.getSettings()).rejects.toThrow(/not linked/);
+    await expect(RobustBluetoothHeadsetVoiceNotes.setSettings('{}')).rejects.toThrow(/not linked/);
+    await expect(RobustBluetoothHeadsetVoiceNotes.deleteRecording('/x.m4a')).rejects.toThrow(/not linked/);
+    expect(RECORDER_EVENT.PLAYBACK_ENDED).toBe('RobustBluetoothHeadsetVoiceNotes:playbackEnded');
+  });
+
   it('defines route/event constants', () => {
     expect(RECORDER_EVENT.STATE_CHANGED).toBe('RobustBluetoothHeadsetVoiceNotes:stateChanged');
     expect(AudioDeviceKind.BLUETOOTH_A2DP).toBe('BLUETOOTH_A2DP');

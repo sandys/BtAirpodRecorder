@@ -333,3 +333,13 @@ describe('native link tracking', () => {
     expect(s.nativeLinked).toBe(false);
   });
 });
+
+describe('CONFIG_LOADED', () => {
+  it('replaces the recording options (persisted settings load) without touching other state', () => {
+    const loaded = {...DEFAULT_CONFIG, sampleRate: 16000, allowSameDeviceResume: false};
+    const next = consoleReducer(initialConsoleState, {type: 'CONFIG_LOADED', config: loaded});
+    expect(next.config).toEqual(loaded);
+    expect(next.logs).toEqual(initialConsoleState.logs);
+    expect(next.recorderState).toBeNull();
+  });
+});

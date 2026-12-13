@@ -352,6 +352,22 @@ def dump_ui(phone):
     return phone.sh("cat", "/sdcard/device-test-ui.xml", timeout=30)
 
 
+def check_record_controls(phone, ui):
+    """Record/Pause/Finish must be on screen without scrolling, Record in the upper part of the screen."""
+    size = re.search(r"(\d+)x(\d+)", phone.sh("wm", "size", timeout=15))
+    height = int(size.group(2)) if size else 2340
+    found = {}
+    for label in ("Start recording", "Pause recording", "Resume recording", "Finish recording"):
+        m = re.search(r'content-desc="' + re.escape(label) + r'"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', ui)
+        if m:
+            found[label] = int(m.group(2))
+    have_pause = "Pause recording" in found or "Resume recording" in found
+    start_y = found.get("Start recording")
+    ok = start_y is not None and have_pause and "Finish recording" in found and start_y < 0.6 * height
+    return ("record_controls_visible", "PASS" if ok else "FAIL",
+            f"on screen: {sorted(found)}; 'Start recording' top y={start_y} (limit {int(0.6 * height)}px)")
+
+
 def check_status_bar(phone, ui):
     """App in front: the status bar must be visible and no labelled app element may sit under it."""
     win = phone.sh("dumpsys", "window", timeout=60)
@@ -455,6 +471,7 @@ def s0_smoke(phone, out_dir, apk):
                    f"after {time.time() - t0:.1f}s"))
     if rendered:
         checks.append(check_status_bar(phone, ui))
+        checks.append(check_record_controls(phone, ui))
         checks.append(check_event_log_screen(phone))
     pid = phone.sh("pidof", PKG, timeout=15).strip()
     checks.append(("process_alive", "PASS" if pid else "FAIL", f"pid {pid or 'none'}"))

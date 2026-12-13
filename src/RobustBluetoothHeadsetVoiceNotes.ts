@@ -34,6 +34,10 @@ interface RobustBluetoothHeadsetVoiceNotesNative {
   listRecordings(): Promise<RecordingFile[]>;
   playRecording(path: string): Promise<void>;
   stopPlayback(): Promise<void>;
+  deleteRecording(path: string): Promise<void>;
+  /** The persisted settings JSON string, or null when never saved. */
+  getSettings(): Promise<string | null>;
+  setSettings(json: string): Promise<void>;
 }
 
 const Native = NativeModules.RobustBluetoothHeadsetVoiceNotes as RobustBluetoothHeadsetVoiceNotesNative | undefined;
@@ -84,6 +88,9 @@ export const RobustBluetoothHeadsetVoiceNotes = {
   listRecordings: async (): Promise<RecordingFile[]> => native().listRecordings(),
   playRecording: async (path: string): Promise<void> => native().playRecording(path),
   stopPlayback: async (): Promise<void> => native().stopPlayback(),
+  deleteRecording: async (path: string): Promise<void> => native().deleteRecording(path),
+  getSettings: async (): Promise<string | null> => native().getSettings(),
+  setSettings: async (json: string): Promise<void> => native().setSettings(json),
 };
 
 export const RobustBluetoothHeadsetVoiceNotesEvents = Native

@@ -82,6 +82,7 @@ export type ConsoleAction =
       input: AudioDeviceIdentity[];
       output?: AudioDeviceIdentity[];
     }
+  | {type: 'CONFIG_LOADED'; config: ConsoleConfig}
   | {type: 'SET_ENGINE'; engine: RecorderEngine}
   | {type: 'SET_SAMPLE_RATE'; sampleRate: number}
   | {type: 'SET_BIT_RATE'; bitRate: number}
@@ -105,6 +106,8 @@ export function consoleReducer(state: ConsoleState, action: ConsoleAction): Cons
         inputDevices: action.input,
         outputDevices: action.output ?? state.outputDevices,
       };
+    case 'CONFIG_LOADED':
+      return {...state, config: action.config};
     case 'SET_ENGINE':
       return {...state, config: {...state.config, engine: action.engine}};
     case 'SET_SAMPLE_RATE':

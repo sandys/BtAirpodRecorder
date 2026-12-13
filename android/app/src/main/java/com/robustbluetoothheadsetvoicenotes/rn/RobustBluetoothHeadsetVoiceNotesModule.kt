@@ -2,6 +2,7 @@ package com.robustbluetoothheadsetvoicenotes.rn
 
 import android.content.Context
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import com.robustbluetoothheadsetvoicenotes.router.AudioDeviceRegistry
 import com.robustbluetoothheadsetvoicenotes.recorder.diagnostics.DiagnosticsProvider
@@ -30,7 +31,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /** Thin RN bridge; the service-shared Kotlin coordinator is authoritative. */
 class RobustBluetoothHeadsetVoiceNotesModule(
@@ -46,6 +49,9 @@ class RobustBluetoothHeadsetVoiceNotesModule(
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var player: MediaPlayer? = null
+    private var playingPath: String? = null
+    /** Duration per "path|mtime|size" (-1 = unknown) so refreshes do not re-open every file. */
+    private val durationCache = ConcurrentHashMap<String, Long>()
     private val eventHub = RecorderEventHub.get(reactContext)
     private val eventListener: (RecorderEvent) -> Unit = { event ->
         emit(EVENT_LOGGED, RnMappers.eventToMap(event))
@@ -233,18 +239,46 @@ class RobustBluetoothHeadsetVoiceNotesModule(
             val files = outputDir.listFiles { file ->
                 file.isFile && file.extension.equals("m4a", ignoreCase = true)
             }.orEmpty().sortedByDescending { it.lastModified() }
+            val live = coordinator.state
+            val writingPath = live.outputFilePath.takeIf {
+                live.phase != RecorderStatePhase.IDLE && live.phase != RecorderStatePhase.ERROR
+            }
             Arguments.createArray().apply {
                 files.forEach { file ->
+                    val durationMs = if (file.absolutePath == writingPath) null else durationMs(file)
                     pushMap(Arguments.createMap().apply {
                         putString("name", file.name)
                         putString("path", file.absolutePath)
                         putDouble("sizeBytes", file.length().toDouble())
                         putDouble("modifiedAtMs", file.lastModified().toDouble())
+                        if (durationMs != null) {
+                            putDouble("durationMs", durationMs.toDouble())
+                        }
                     })
                 }
             }
         }.onSuccess(promise::resolve)
             .onFailure { promise.reject("LIST_RECORDINGS_FAILED", it) }
+    }
+
+    /** Cheap duration lookup; null when the file cannot be read (e.g. still being written). */
+    private fun durationMs(file: File): Long? {
+        if (durationCache.size > MAX_DURATION_CACHE) {
+            durationCache.clear()
+        }
+        val key = "${file.absolutePath}|${file.lastModified()}|${file.length()}"
+        val cached = durationCache.getOrPut(key) {
+            runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(file.absolutePath)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }.getOrNull() ?: -1L
+        }
+        return if (cached > 0L) cached else null
     }
 
     @ReactMethod fun playRecording(path: String, promise: Promise) {
@@ -256,9 +290,13 @@ class RobustBluetoothHeadsetVoiceNotesModule(
             player = mediaPlayer
             try {
                 mediaPlayer.setDataSource(file.absolutePath)
-                mediaPlayer.setOnCompletionListener { stopPlayer() }
+                mediaPlayer.setOnCompletionListener {
+                    stopPlayer()
+                    emit(PLAYBACK_ENDED, null)
+                }
                 mediaPlayer.prepare()
                 mediaPlayer.start()
+                playingPath = file.absolutePath
             } catch (t: Throwable) {
                 stopPlayer()
                 throw t
@@ -271,6 +309,40 @@ class RobustBluetoothHeadsetVoiceNotesModule(
         stopPlayer()
         promise.resolve(null)
     }
+
+    /** Deletes one finished recording; refuses the file the active session is writing. */
+    @ReactMethod fun deleteRecording(path: String, promise: Promise) {
+        runCatching {
+            val file = validatedRecording(path)
+            val live = coordinator.state
+            val sessionActive = live.phase != RecorderStatePhase.IDLE && live.phase != RecorderStatePhase.ERROR
+            val writing = live.outputFilePath?.let { File(it).canonicalFile }
+            require(!(sessionActive && writing == file)) { "Recording is still in progress" }
+            if (playingPath == file.absolutePath) {
+                stopPlayer()
+            }
+            check(file.delete()) { "Could not delete the recording" }
+        }.onSuccess { promise.resolve(null) }
+            .onFailure { promise.reject("DELETE_FAILED", it) }
+    }
+
+    /** The app settings as one JSON string (SharedPreferences), or null when never saved. */
+    @ReactMethod fun getSettings(promise: Promise) {
+        runCatching { settingsPrefs().getString(SETTINGS_KEY, null) }
+            .onSuccess { promise.resolve(it) }
+            .onFailure { promise.reject("SETTINGS_FAILED", it) }
+    }
+
+    /** Stores the settings JSON string; malformed JSON is rejected so it cannot replace good settings. */
+    @ReactMethod fun setSettings(json: String, promise: Promise) {
+        runCatching {
+            JSONObject(json)
+            check(settingsPrefs().edit().putString(SETTINGS_KEY, json).commit()) { "Could not write settings" }
+        }.onSuccess { promise.resolve(null) }
+            .onFailure { promise.reject("SETTINGS_FAILED", it) }
+    }
+
+    private fun settingsPrefs() = reactContext.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
 
     private fun validatedRecording(path: String): File {
         val root = (reactContext.getExternalFilesDir(null) ?: reactContext.filesDir).canonicalFile
@@ -286,6 +358,7 @@ class RobustBluetoothHeadsetVoiceNotesModule(
             runCatching { mediaPlayer.release() }
         }
         player = null
+        playingPath = null
     }
 
     private fun launchState(
@@ -323,6 +396,10 @@ class RobustBluetoothHeadsetVoiceNotesModule(
     companion object {
         const val NAME = "RobustBluetoothHeadsetVoiceNotes"
         const val EVENT_LOGGED = "RobustBluetoothHeadsetVoiceNotes:eventLogged"
+        const val PLAYBACK_ENDED = "RobustBluetoothHeadsetVoiceNotes:playbackEnded"
         private const val HISTORY_WAIT_MS = 1_500L
+        private const val SETTINGS_PREFS = "voice_notes_settings"
+        private const val SETTINGS_KEY = "settings_json"
+        private const val MAX_DURATION_CACHE = 500
     }
 }
