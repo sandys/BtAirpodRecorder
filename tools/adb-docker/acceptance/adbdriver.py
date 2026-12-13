@@ -195,20 +195,10 @@ class Run:
             self.notify(None)
 
     def notify(self, message: Optional[str]) -> None:
-        """Show the operator instruction in ONE place: the app's persistent status notification when a
-        recording service is running, otherwise a single shell notification. None clears both. Best effort."""
+        """Show the operator instruction ONLY in the app's persistent status notification (the debug hook
+        starts it if no recording is running). None clears it. No other notification is ever posted."""
         try:
-            if message is None:
-                self.hook("instruct", {"text": "none"}, wait_s=8.0)
-                self.adb.shell("cmd notification cancel devicetest 2>/dev/null", timeout=15)
-                return
-            res = self.hook("instruct", {"text": message}, wait_s=8.0)
-            if res and res.get("ok") == "true":
-                self.adb.shell("cmd notification cancel devicetest 2>/dev/null", timeout=15)
-                return
-            quoted = shlex.quote(message)
-            self.adb.shell(f"cmd notification post -S bigtext -t 'Test step: do this now' devicetest {quoted}",
-                           timeout=15)
+            self.hook("instruct", {"text": message if message is not None else "none"}, wait_s=8.0)
         except Exception:  # noqa: BLE001 - instructions are a convenience; never fail a scenario on them
             pass
 

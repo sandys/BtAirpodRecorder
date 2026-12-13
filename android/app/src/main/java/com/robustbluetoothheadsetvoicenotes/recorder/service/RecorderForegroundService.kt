@@ -95,7 +95,7 @@ class RecorderForegroundService : Service() {
         val failure: Exception? = try {
             startForeground(
                 NOTIF_ID,
-                buildNotification(getString(R.string.rec_notif_title)),
+                buildNotification(initialStatusText().also { lastStateText = it }),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
             )
             null
@@ -113,6 +113,14 @@ class RecorderForegroundService : Service() {
             coordinator.reportFailure("FOREGROUND_SERVICE_FAILED", message)
             stopSelf()
         }
+    }
+
+    /** Status line matching the live phase (the service may be started only to show a test step). */
+    private fun initialStatusText(): String = when (coordinator.state.phase) {
+        RecorderStatePhase.IDLE, RecorderStatePhase.ERROR -> "Not recording"
+        RecorderStatePhase.PAUSED -> getString(R.string.rec_notif_paused)
+        RecorderStatePhase.PAUSED_ROUTE_LOST -> getString(R.string.rec_notif_route_lost)
+        else -> getString(R.string.rec_notif_title)
     }
 
     /** Persistent, non-ongoing notification so a failed session is not silently dropped. */
@@ -223,12 +231,20 @@ class RecorderForegroundService : Service() {
 
         @Volatile private var running: RecorderForegroundService? = null
 
-        /** Sets/clears the instruction; returns true if the status notification is showing it now. */
-        fun setOperatorInstruction(text: String?): Boolean {
+        /**
+         * Sets/clears the instruction in the ONE status notification. With no recording running,
+         * the service is started so the instruction still lives in the status notification; when
+         * cleared while idle, that notification is removed again.
+         */
+        fun setOperatorInstruction(context: Context, text: String?) {
             operatorInstruction = text?.takeIf { it.isNotBlank() }
-            val service = running ?: return false
-            Handler(Looper.getMainLooper()).post { service.refreshNotification() }
-            return true
+            val service = running
+            val idle = RecorderSessionOwner.get(context).state.phase == RecorderStatePhase.IDLE
+            when {
+                operatorInstruction != null && service == null -> start(context)
+                operatorInstruction == null && service != null && idle -> stop(context)
+                service != null -> Handler(Looper.getMainLooper()).post { service.refreshNotification() }
+            }
         }
     }
 }
