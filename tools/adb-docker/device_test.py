@@ -217,6 +217,32 @@ def installed(phone):
     return f"package:{PKG}" in phone.sh("pm", "list", "packages", PKG, timeout=30)
 
 
+CHUNK = 512 * 1024
+
+
+def chunked_transfer(a, phone, apk, remote):
+    """Write `apk` to `remote` on the phone in CHUNK pieces (dd at offset); retry stalled chunks. Returns retries."""
+    data = open(apk, "rb").read()
+    phone.sh("rm", "-f", remote, timeout=30)
+    retries = 0
+    for off in range(0, len(data), CHUNK):
+        piece = data[off:off + CHUNK]
+        cmd = f"dd of={remote} bs={CHUNK} seek={off // CHUNK} conv=notrunc 2>/dev/null"
+        for attempt in range(6):
+            try:
+                subprocess.run(["docker", "exec", "-i", a.container, "adb", "-s", a.serial, "exec-in", cmd],
+                               input=piece, capture_output=True, timeout=15)
+                size = phone.sh("stat", "-c", "%s", remote, timeout=30).strip()
+                if size.isdigit() and int(size) >= off + len(piece):
+                    break
+            except subprocess.TimeoutExpired:
+                pass
+            retries += 1
+        else:
+            die(f"chunk at offset {off} stalled 6 times (USB link unhealthy; replug the cable)")
+    return retries
+
+
 def install(a, phone, apk, digest):
     st = load_state()
     if not a.force_install and st.get("installed_apk_sha256") == digest and installed(phone):
@@ -229,29 +255,16 @@ def install(a, phone, apk, digest):
         log("APK already on the phone (same sha256); skipping transfer")
     else:
         subprocess.run(["docker", "cp", apk, f"{a.container}:/tmp/app-debug.apk"], check=True, capture_output=True)
-        # `adb push` (sync protocol) stalls indefinitely after ~1 MB over usbip on this setup;
-        # streaming with exec-in stalls ~60 s once and then completes (measured 68 s for 41 MB).
-        timeout = max(300, int(size_mb * 8))
-        log(f"streaming {size_mb:.1f} MB to the phone via exec-in (expect a ~60 s pause near 1 MB)...")
+        # Large PC->phone transfers stall unpredictably over usbip (adb push and one long exec-in both hung
+        # for minutes). Small writes succeed, so send 512 KB chunks with dd at their offsets and retry any
+        # chunk that stalls (measured: 41 MB in 17 s with 2 retried chunks).
+        log(f"transferring {size_mb:.1f} MB in 512 KB chunks...")
         t0 = time.time()
-        try:
-            r = subprocess.run(["docker", "exec", a.container, "sh", "-c",
-                                f"adb -s {a.serial} exec-in 'cat > {remote}' < /tmp/app-debug.apk"],
-                               capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            die(f"transfer of {size_mb:.1f} MB did not finish in {timeout}s (USB link stalled; replug)")
-        # exec-in can return before the phone-side `cat` has written everything: wait for the full size.
-        want_size = os.path.getsize(apk)
-        size_deadline = time.time() + 180
-        while time.time() < size_deadline:
-            got_size = phone.sh("stat", "-c", "%s", remote, timeout=30).strip()
-            if got_size == str(want_size):
-                break
-            time.sleep(3)
+        retries = chunked_transfer(a, phone, apk, remote)
         got = phone.sh("sha256sum", remote, timeout=60).split()[:1]
         if got != [digest]:
-            die(f"transfer corrupted or incomplete (phone sha256 {got}, expected {digest[:16]}): {r.stderr[-200:]}")
-        log(f"transferred and verified in {time.time() - t0:.0f}s")
+            die(f"transfer corrupted or incomplete (phone sha256 {got}, expected {digest[:16]})")
+        log(f"transferred and verified in {time.time() - t0:.0f}s ({retries} chunk retries)")
     out = phone.sh("pm", "install", "-r", "-t", remote, timeout=300)
     if "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in out:
         if not a.allow_uninstall:
@@ -294,6 +307,7 @@ def preflight(a, phone):
         phone.sh("pm", "grant", PKG, f"android.permission.{perm}", timeout=15)
     phone.sh("input", "keyevent", "KEYCODE_WAKEUP", timeout=15)
     phone.sh("wm", "dismiss-keyguard", timeout=15)
+    phone.sh("cmd", "statusbar", "collapse", timeout=15)  # a pulled-down shade would cover the app
     if unlocked(phone):
         return
     deadline = time.time() + a.unlock_timeout
@@ -399,6 +413,10 @@ def s0_smoke(phone, out_dir, apk):
         time.sleep(1.5)
         phone.sh("uiautomator", "dump", "/sdcard/device-test-ui.xml", timeout=60)
         ui = phone.sh("cat", "/sdcard/device-test-ui.xml", timeout=30)
+        if f'package="{PKG}"' not in ui and 'package="com.android.systemui"' in ui:
+            # Notification shade / quick settings is covering the app (operator pulled it down).
+            phone.sh("cmd", "statusbar", "collapse", timeout=15)
+            continue
         if "16 KB-compatible" in ui or "Android app compatibility" in ui:
             # Debuggable-app compatibility dialog (see elf_16kb_alignment). Suppress it for this
             # package so it cannot cover the app during the scenarios.
