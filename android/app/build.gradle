@@ -103,3 +103,16 @@ dependencies {
     testImplementation("org.mockito:mockito-core:5.12.0")
     testImplementation("org.mockito.kotlin:mockito-kotlin:5.4.0")
 }
+
+// react-native-vector-icons (Paper's MaterialCommunityIcons): bundle only the one font used.
+project.ext.vectoricons = [
+    iconFontNames: ['MaterialCommunityIcons.ttf']
+]
+apply from: file("../../node_modules/react-native-vector-icons/fonts.gradle")
+
+// fonts.gradle registers its output as an assets srcDir but only wires the copy task to
+// generate*Assets/lint tasks. Declare the dependency explicitly for the asset merge too,
+// so Gradle 8 does not reject an undeclared input/output relationship.
+tasks.matching { it.name ==~ /merge.*Assets/ }.configureEach {
+    dependsOn("copyReactNativeVectorIconFonts")
+}

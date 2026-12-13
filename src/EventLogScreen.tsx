@@ -1,5 +1,17 @@
 import React, {useCallback, useMemo, useState} from 'react';
-import {FlatList, Modal, Pressable, SafeAreaView, Share, StyleSheet, Text, View} from 'react-native';
+import {FlatList, Share, StyleSheet, View} from 'react-native';
+import {
+  Appbar,
+  Button,
+  Card,
+  Chip,
+  Dialog,
+  List,
+  Modal,
+  Text,
+  useTheme,
+} from 'react-native-paper';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 import {
   buildEventLogExport,
   eventAccessibilityLabel,
@@ -9,10 +21,9 @@ import {
   filterEvents,
   formatClockTime,
   formatEventMessage,
-  severityColor,
-  severityIcon,
 } from './eventLogFormat';
 import type {EventFilter} from './eventLogFormat';
+import {severityIconName, severityTone} from './theme';
 import type {RecorderEvent} from './types';
 
 interface Props {
@@ -27,8 +38,12 @@ interface Props {
  * Full-screen recorder event log: why the recorder paused/resumed, and which
  * devices connected/disconnected. Newest first, filterable, live-updating
  * (the parent feeds `events` from the `eventLogged` native event).
+ * Rendered in a Paper Portal; the app bar handles the status-bar inset and the
+ * list/footer the navigation-bar inset.
  */
 export function EventLogScreen({visible, events, onClose, onClear}: Props): React.JSX.Element {
+  const theme = useTheme();
+  const insets = useSafeAreaInsets();
   const [filter, setFilter] = useState<EventFilter>('all');
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [confirmClear, setConfirmClear] = useState(false);
@@ -64,49 +79,61 @@ export function EventLogScreen({visible, events, onClose, onClear}: Props): Reac
   }, [onClear]);
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={close}>
-      <SafeAreaView style={styles.root} accessibilityViewIsModal>
-        <View style={styles.header}>
-          <Text style={styles.title} accessibilityRole="header">Event log</Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Close event log"
-            onPress={close}
-            style={styles.action}>
-            <Text style={styles.actionText}>Close</Text>
-          </Pressable>
-        </View>
+    <>
+      <Modal
+        visible={visible}
+        onDismiss={close}
+        dismissable
+        dismissableBackButton
+        style={styles.modal}
+        // The app bar below handles the top inset and the list the bottom inset.
+        contentContainerStyle={[styles.content, {backgroundColor: theme.colors.background}]}>
+        <Appbar.Header mode="small" elevated>
+          <Appbar.Action icon="close" accessibilityLabel="Close event log" onPress={close} />
+          <Appbar.Content title="Event log" />
+          <Appbar.Action
+            icon="share-variant"
+            accessibilityLabel="Share event log as JSON"
+            onPress={share}
+          />
+          <Appbar.Action
+            icon="delete-sweep"
+            accessibilityLabel="Clear event log"
+            disabled={events.length === 0}
+            onPress={() => setConfirmClear(true)}
+          />
+        </Appbar.Header>
 
         <View style={styles.filters} accessibilityRole="tablist">
-          {EVENT_FILTERS.map(key => {
-            const selected = key === filter;
-            return (
-              <Pressable
-                key={key}
-                accessibilityRole="tab"
-                accessibilityLabel={`${EVENT_FILTER_LABELS[key]} filter`}
-                accessibilityState={{selected}}
-                onPress={() => setFilter(key)}
-                style={[styles.filter, selected && styles.filterActive]}>
-                <Text style={[styles.filterText, selected && styles.filterTextActive]}>
-                  {EVENT_FILTER_LABELS[key]}
-                </Text>
-              </Pressable>
-            );
-          })}
+          {EVENT_FILTERS.map(key => (
+            <Chip
+              key={key}
+              mode="outlined"
+              showSelectedCheck
+              selected={key === filter}
+              accessibilityRole="tab"
+              accessibilityLabel={`${EVENT_FILTER_LABELS[key]} filter`}
+              onPress={() => setFilter(key)}>
+              {EVENT_FILTER_LABELS[key]}
+            </Chip>
+          ))}
         </View>
 
-        <Text style={styles.count} accessibilityLiveRegion="polite">
+        <Text
+          variant="labelMedium"
+          style={[styles.count, {color: theme.colors.onSurfaceVariant}]}
+          accessibilityLiveRegion="polite">
           {`${visibleEvents.length} of ${events.length} events, newest first`}
         </Text>
 
         <FlatList
           style={styles.list}
+          contentContainerStyle={{paddingBottom: insets.bottom + 16, paddingLeft: insets.left, paddingRight: insets.right}}
           data={visibleEvents}
           keyExtractor={item => item.id}
           initialNumToRender={20}
           ListEmptyComponent={
-            <Text style={styles.empty}>
+            <Text variant="bodyMedium" style={[styles.empty, {color: theme.colors.onSurfaceVariant}]}>
               {events.length === 0 ? 'No events recorded yet.' : 'No events match this filter.'}
             </Text>
           }
@@ -115,50 +142,30 @@ export function EventLogScreen({visible, events, onClose, onClear}: Props): Reac
           )}
         />
 
-        {confirmClear ? (
-          <View style={styles.confirm} accessibilityLiveRegion="assertive">
-            <Text style={styles.confirmText}>
-              {`Delete all ${events.length} ${events.length === 1 ? 'event' : 'events'}? This cannot be undone.`}
-            </Text>
-            <View style={styles.footerRow}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Cancel clearing the event log"
-                onPress={() => setConfirmClear(false)}
-                style={styles.action}>
-                <Text style={styles.actionText}>Cancel</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Confirm clear event log"
-                onPress={doClear}
-                style={[styles.action, styles.danger]}>
-                <Text style={styles.actionText}>Delete all</Text>
-              </Pressable>
-            </View>
-          </View>
-        ) : (
-          <View style={styles.footerRow}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Share event log as JSON"
-              onPress={share}
-              style={styles.action}>
-              <Text style={styles.actionText}>Share</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Clear event log"
-              accessibilityState={{disabled: events.length === 0}}
-              disabled={events.length === 0}
-              onPress={() => setConfirmClear(true)}
-              style={[styles.action, events.length === 0 && styles.disabled]}>
-              <Text style={styles.actionText}>Clear</Text>
-            </Pressable>
-          </View>
-        )}
-      </SafeAreaView>
-    </Modal>
+      </Modal>
+      {/* Both Modal and Dialog render through the Paper portal host; the dialog mounts later, so it stacks on top. */}
+      <Dialog visible={confirmClear} onDismiss={() => setConfirmClear(false)}>
+        <Dialog.Title>Clear event log?</Dialog.Title>
+        <Dialog.Content>
+          <Text variant="bodyMedium">
+            {`Delete all ${events.length} ${events.length === 1 ? 'event' : 'events'}? This cannot be undone.`}
+          </Text>
+        </Dialog.Content>
+        <Dialog.Actions>
+          <Button
+            accessibilityLabel="Cancel clearing the event log"
+            onPress={() => setConfirmClear(false)}>
+            Cancel
+          </Button>
+          <Button
+            accessibilityLabel="Confirm clear event log"
+            textColor={theme.colors.error}
+            onPress={doClear}>
+            Delete all
+          </Button>
+        </Dialog.Actions>
+      </Dialog>
+    </>
   );
 }
 
@@ -167,60 +174,41 @@ function EventRow({event, expanded, onToggle}: {
   expanded: boolean;
   onToggle: (id: string) => void;
 }): React.JSX.Element {
-  const color = severityColor(event.severity);
+  const theme = useTheme();
+  const color = severityTone(theme, event.severity);
   return (
-    <Pressable
-      testID={`event-row-${event.id}`}
-      accessibilityRole="button"
-      accessibilityLabel={eventAccessibilityLabel(event)}
-      accessibilityHint={expanded ? 'Double tap to hide details' : 'Double tap to show details'}
-      accessibilityState={{expanded}}
-      onPress={() => onToggle(event.id)}
-      style={[styles.row, {borderLeftColor: color}]}>
-      <View style={styles.rowTop}>
-        <Text style={styles.time}>{formatClockTime(event.timeMs)}</Text>
-        <Text style={[styles.icon, {color}]} accessible={false}>{severityIcon(event.severity)}</Text>
-        <Text style={styles.message}>{formatEventMessage(event)}</Text>
-      </View>
-      {expanded && (
+    <Card mode="outlined" style={[styles.row, {borderLeftColor: color}]}>
+      <List.Accordion
+        testID={`event-row-${event.id}`}
+        title={formatEventMessage(event)}
+        titleNumberOfLines={4}
+        description={formatClockTime(event.timeMs)}
+        left={props => <List.Icon {...props} icon={severityIconName(event.severity)} color={color} />}
+        expanded={expanded}
+        onPress={() => onToggle(event.id)}
+        accessibilityLabel={eventAccessibilityLabel(event)}
+        style={styles.accordion}>
         <View style={styles.details}>
           {eventDetails(event).map(row => (
-            <Text key={row.label} style={styles.detail} selectable>
-              <Text style={styles.detailLabel}>{row.label}: </Text>
-              {row.value}
+            <Text key={row.label} variant="bodySmall" style={styles.detail} selectable>
+              {`${row.label}: ${row.value}`}
             </Text>
           ))}
         </View>
-      )}
-    </Pressable>
+      </List.Accordion>
+    </Card>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {flex: 1, backgroundColor: '#0b0b0d'},
-  header: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingTop: 8},
-  title: {color: '#fff', fontSize: 20, fontWeight: '700'},
-  filters: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 16, paddingTop: 8},
-  filter: {minHeight: 48, minWidth: 48, paddingHorizontal: 14, justifyContent: 'center', borderRadius: 24, backgroundColor: '#1a1a1f', borderWidth: 1, borderColor: '#333'},
-  filterActive: {backgroundColor: '#243b63', borderColor: '#8ab4f8'},
-  filterText: {color: '#bbb', fontSize: 13},
-  filterTextActive: {color: '#fff', fontWeight: '600'},
-  count: {color: '#9aa0a6', fontSize: 12, paddingHorizontal: 16, paddingTop: 8},
+  modal: {margin: 0, justifyContent: 'flex-start'},
+  content: {flex: 1, marginTop: 0, marginBottom: 0},
+  filters: {flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingHorizontal: 16, paddingTop: 12},
+  count: {paddingHorizontal: 16, paddingTop: 12},
   list: {flex: 1, marginTop: 4},
-  empty: {color: '#9aa0a6', padding: 24, textAlign: 'center'},
-  row: {minHeight: 48, marginHorizontal: 12, marginTop: 6, padding: 10, borderRadius: 8, backgroundColor: '#1a1a1f', borderLeftWidth: 4},
-  rowTop: {flexDirection: 'row', alignItems: 'flex-start', gap: 8},
-  time: {color: '#9aa0a6', fontFamily: 'monospace', fontSize: 11, marginTop: 2},
-  icon: {fontSize: 14, width: 18, textAlign: 'center'},
-  message: {color: '#fff', fontSize: 14, flex: 1},
-  details: {marginTop: 8, paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: '#333'},
-  detail: {color: '#ddd', fontFamily: 'monospace', fontSize: 11, marginTop: 3},
-  detailLabel: {color: '#8ab4f8'},
-  footerRow: {flexDirection: 'row', justifyContent: 'space-between', gap: 12, padding: 12},
-  action: {minHeight: 48, minWidth: 96, paddingHorizontal: 16, alignItems: 'center', justifyContent: 'center', borderRadius: 24, backgroundColor: '#243b63', borderWidth: 1, borderColor: '#8ab4f8'},
-  actionText: {color: '#fff', fontSize: 15, fontWeight: '600'},
-  danger: {backgroundColor: '#7a1f1f', borderColor: '#f28b82'},
-  disabled: {opacity: 0.4},
-  confirm: {padding: 12, backgroundColor: '#2a1515'},
-  confirmText: {color: '#fff', fontSize: 14},
+  empty: {padding: 24, textAlign: 'center'},
+  row: {marginHorizontal: 12, marginTop: 8, borderLeftWidth: 4, overflow: 'hidden'},
+  accordion: {backgroundColor: 'transparent'},
+  details: {paddingHorizontal: 16, paddingBottom: 12, gap: 4},
+  detail: {fontFamily: 'monospace'},
 });

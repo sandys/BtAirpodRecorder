@@ -1,5 +1,12 @@
 # Owed items (update every turn)
 
+## UI rework (user: app covers the status bar; "make a decent app, use a theme library")
+- Cause: RN 0.77 + targetSdk 35 is edge-to-edge and our screens ignored insets. Fix: React Native Paper 5.15.5 (MD3) + safe-area-context 5.11.1 + vector icons; keep behaviour and the accessibility strings used by device_test S0.
+- Sub-agent UI: RUNNING job sess_63d7997f-c7e8-4882-be01-aba2d46a4894.
+## Notifications (user: "u still have two notifications... u disobeyed me")
+- CORRECTION made: I had added a fallback notification against the instruction, and `cmd notification cancel` does not exist, so stale shell "Device test" notifications piled up. Now instructions go ONLY into the recorder status notification (started with status "Not recording" when idle); no shell notifications (abab5cd). The user must swipe away stale ones once.
+- Physical scenarios S3/S4/S5/S9 still NOT RUN (the run was cancelled for the notification and UI changes).
+
 ## Event log screen (user request: earbuds flap -> irritating pause/unpause; "u cant fix this"; app must show the reason)
 - Do NOT change pause/resume behaviour; add observability: native ring buffer + JSONL persistence, RN getEventLog/clearEventLog/eventLogged, Event log screen with filters/share, pure TS formatter, tests.
 - Sub-agent EL: DONE, pushed 15e91fb; CI run #17 green first try; JVM 122/122 (app 86 incl. 54 new event-log tests; library 36); jest 134/134; harness 50 OK. S0 now also opens the Event log screen (tap button, verify Close/Share/Clear controls, close) -> NOT YET RUN on the phone (phone unplugged).
