@@ -352,6 +352,29 @@ def dump_ui(phone):
     return phone.sh("cat", "/sdcard/device-test-ui.xml", timeout=30)
 
 
+def check_status_bar(phone, ui):
+    """App in front: the status bar must be visible and no labelled app element may sit under it."""
+    win = phone.sh("dumpsys", "window", timeout=60)
+    m = re.search(r"type=statusBars frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\] visible=(\w+)", win)
+    if not m:
+        return ("status_bar_visible", "FAIL", "status bar inset not found in dumpsys window")
+    bar_bottom, visible = int(m.group(4)), m.group(5) == "true"
+    tops = []
+    for node in re.findall(r"<node [^>]*>", ui):
+        if f'package="{PKG}"' not in node:
+            continue
+        label = re.search(r'(?:text|content-desc)="([^"]+)"', node)
+        b = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
+        if label and b:
+            tops.append((int(b.group(2)), label.group(1)[:40]))
+    if not tops:
+        return ("status_bar_visible", "FAIL", "no labelled app elements in the UI dump")
+    top_y, top_label = min(tops)
+    ok = visible and top_y >= bar_bottom
+    return ("status_bar_visible", "PASS" if ok else "FAIL",
+            f"status bar visible={visible} height={bar_bottom}px; topmost app element '{top_label}' at y={top_y}px")
+
+
 def check_event_log_screen(phone):
     """Open the Event log screen from the main screen, verify its controls render, close it."""
     ui = dump_ui(phone)
@@ -431,6 +454,7 @@ def s0_smoke(phone, out_dir, apk):
                    f"main screen markers {UI_MARKERS} {'found' if rendered else 'NOT found'} in the UI dump "
                    f"after {time.time() - t0:.1f}s"))
     if rendered:
+        checks.append(check_status_bar(phone, ui))
         checks.append(check_event_log_screen(phone))
     pid = phone.sh("pidof", PKG, timeout=15).strip()
     checks.append(("process_alive", "PASS" if pid else "FAIL", f"pid {pid or 'none'}"))
