@@ -185,6 +185,25 @@ class Run:
         print(f"\n[{self.adb.now().strftime('%H:%M:%S.%f')[:-3]}] OPERATOR: {message}", flush=True)
         if auto:
             return self.mark(label)
+        self.notify(message)
+        try:
+            return self._prompt_wait(label)
+        finally:
+            self.notify(None)
+
+    def notify(self, message: Optional[str]) -> None:
+        """Show the operator instruction as a notification on the phone (None removes it). Best effort."""
+        try:
+            if message is None:
+                self.adb.shell("cmd notification cancel devicetest 2>/dev/null", timeout=15)
+            else:
+                quoted = "'" + message.replace("'", "'\\''") + "'"
+                self.adb.shell(f"cmd notification post -S bigtext -t 'Device test: do this now' devicetest {quoted}",
+                               timeout=15)
+        except Exception:  # noqa: BLE001 - instructions are a convenience; never fail a scenario on them
+            pass
+
+    def _prompt_wait(self, label: str) -> datetime:
         detector = DETECTORS.get(label)
         if self.auto_detect:
             if detector is None:
