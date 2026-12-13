@@ -2,8 +2,9 @@
 
 ## Basic UX (user, frustrated: "why are the most basic things not taken care of? clear record/pause/finish buttons at the top; auto-record only as an explicit setting, Shazam-style")
 - My failure: I shipped a console-first UI and never evaluated it as a user would. Acknowledged.
-- Sub-agent UX: RUNNING job sess_f8563963-4996-4a20-b95a-221e28b7dc8c: Paper BottomNavigation (Record / Recordings / Settings); Record/Pause/Finish at the top; auto-record-on-open setting (default OFF) with a Shazam-style big button; persisted settings via native SharedPreferences; readable recordings with delete.
-- device-test S0 now also requires Start/Pause/Finish on screen without scrolling, Start in the upper 60% (uncommitted until the UI lands, or it fails on the current build).
+- Sub-agent UX: DONE, committed 8fe53a0; CI run #26 green (native getSettings/setSettings/deleteRecording/duration compiled); jest 178/178; harness 53 OK. Installed on the phone (APK sha256 2209b05c); smoke test + screenshots NOT yet run (phone locked).
+  UX gaps -> outcomes: 1 Kotlin uncompiled -> RESOLVED (CI #26). 2 not seen on device (button wrap, no-scroll) -> WAITS: next smoke run (record_controls_visible check) + screenshots. 3 auto-start also on return from Share/other apps -> ASK USER if that matches "each time the app is opened" (alternative: require >= N s in background). 4 auto-start allowed after ERROR -> accepted. 5 no auto-start if native refresh fails -> accepted (banner shown). 6 no Share (needs FileProvider) -> ASK USER whether to add. 7 duration best-effort -> accepted. 8 files changed by others -> mine (notes, device_test).
+- device-test S0 record_controls_visible check committed in 8fe53a0.
 
 ## UI rework (user: app covers the status bar; "make a decent app, use a theme library")
 - Cause: RN 0.77 + targetSdk 35 is edge-to-edge and our screens ignored insets. Fix: React Native Paper 5.15.5 (MD3) + safe-area-context 5.11.1 + vector icons; keep behaviour and the accessibility strings used by device_test S0.
