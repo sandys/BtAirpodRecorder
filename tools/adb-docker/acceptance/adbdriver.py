@@ -30,7 +30,7 @@ DETECTORS = {
     "earbuds_connect_midrec": (ACL_UP, "earbuds connecting (ACL up)"),
     "earbuds_in_case": (ACL_DOWN, "earbuds disconnecting (ACL down)"),
 }
-DETECT_TIMEOUT_S = 180
+DETECT_TIMEOUT_S = 300
 
 
 def hook_command(package: str, cmd: str, cid: str, extras: Optional[dict] = None,
@@ -207,7 +207,14 @@ class Run:
         detector = DETECTORS.get(label)
         if self.auto_detect:
             if detector is None:
-                return self.mark(label)  # preparatory step (e.g. "earbuds in your ears"): no wait
+                if label == "earbuds_in_ears" and not self.bt_present():
+                    # Headset is off/disconnected: wait for it to connect before the scenario records.
+                    print(f"    -> waiting for the headset to connect (up to {DETECT_TIMEOUT_S}s)", flush=True)
+                    ts = self.wait_log(ACL_UP, DETECT_TIMEOUT_S)
+                    if ts is None:
+                        raise RuntimeError("headset never connected; turn it on / take it out of the case")
+                    time.sleep(4)  # let HFP/SCO profiles come up after the ACL link
+                return self.mark(label)  # preparatory step: no further wait
             if label == "earbuds_in_case" and not self.bt_present():
                 print("    -> earbuds already disconnected", flush=True)
                 return self.mark(label)

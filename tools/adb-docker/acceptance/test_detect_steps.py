@@ -49,8 +49,29 @@ class DetectTests(unittest.TestCase):
     def test_preparatory_step_does_not_wait(self):
         r = run()
         t0 = time.time()
+        r.prompt("speak", "Start speaking now.")
+        self.assertLess(time.time() - t0, 0.2)
+
+    def test_in_ears_does_not_wait_when_headset_connected(self):
+        r = run()
+        r.bt_present = lambda: True
+        t0 = time.time()
         r.prompt("earbuds_in_ears", "Earbuds in ears.")
         self.assertLess(time.time() - t0, 0.2)
+
+    def test_in_ears_waits_for_acl_up_when_headset_off(self):
+        r = run()
+        r.bt_present = lambda: False
+        up = P.LogLine(datetime(2026, 12, 12, 13, 6, 0), 1, 2, "I", "BluetoothRemoteDevices",
+                       "aclStateChangeCallback: BR/EDR Connected XX")
+        threading.Timer(0.3, lambda: r.lines.append(up)).start()
+        old_sleep = D.time.sleep
+        D.time.sleep = lambda s: old_sleep(min(s, 0.2))  # skip the 4 s profile settle delay
+        try:
+            r.prompt("earbuds_in_ears", "Earbuds in ears.")
+        finally:
+            D.time.sleep = old_sleep
+        self.assertEqual(r.marks[-1][1], "earbuds_in_ears")
 
     def test_timeout_raises(self):
         r = run()
